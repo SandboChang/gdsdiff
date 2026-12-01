@@ -2,34 +2,29 @@
 
 ## Unreleased
 
-- Prepare native polygon buffers in parallel without intermediate flattened
-  polygons or redundant host hashing on the uncached CUDA path. Report input
-  preparation phases and CUDA record upload time separately.
-- Summarize layer counts in one pass and reuse exact integer coordinates when
-  applying allowed regions, without changing the emitted geometry.
-- Stop assembling boundaries once eligible CUDA comparisons prove they need
-  exact hole correction. Then use sparse gdstk coverage on the aligned native
-  buffers and keep the CUDA inventory evidence.
-- Correct sparse hole edits even when polygon counts or vertex offsets differ.
-  Verify omitted records and retained inventory exactly, recover from local
-  Boolean warnings only with agreeing full vertices, and report the proof and
-  numerical recovery separately from GPU execution.
-- Reject partial GDSTK Boolean output in all comparison modes. Keep verified
-  recovery diagnostics in the structured report rather than default stderr;
-  keep unsuccessful recovery visible, even when exact CPU fallback succeeds.
-- Use `GDSDIFF_NATIVE_CACHE_DIR` for cache overrides; the former
-  consumer-specific alias is no longer read.
+- Add `--require-gpu-diff` and `CompareConfig(require_gpu_diff=True)` to
+  require CUDA for source inventory, directional coverage including holes,
+  and allowance classification. Unverified comparisons return exit 2
+  without CPU fallback. Existing `--require-gpu` behavior is unchanged.
+- In strict CUDA mode, the independent CPU audit checks exact filled coverage
+  and allowance classification even when path splits or hole bridges differ.
+  Source inventory still requires full vertex and multiplicity agreement.
 
 ## 0.2.0
 
-- Support unit-magnification, orthogonally rotated GDS references in the
-  shared CUDA and Metal native polygon reader.
-- Report GPU failures and retain exact CPU fallback evidence. GPU-required
-  comparisons return exit 2 if no useful GPU comparison was performed.
-- Compact CUDA overlap searches by tile and reuse eligible native polygon
-  buffers for exact hole correction, with independent vertex-level CPU audit.
-- Add a single-file `inspect` command and inventory geometry layers without
-  expanding repeated placements.
+- Speed up CUDA comparisons with parallel input preparation and verified
+  sparse hole correction, even when polygon counts change. An independent
+  CPU audit can check full coverage vertices and source inventory.
+- Support unit-scale GDS references rotated by multiples of 90 degrees on
+  CUDA and Metal.
+- Keep GPU failures visible even when exact CPU fallback succeeds.
+  `--require-gpu` returns exit 2 if no GPU comparison ran.
+- Reject partial GDSTK Boolean output. Record verified recoveries in the
+  report and keep failed recovery visible.
+- Add `gdsdiff inspect` to list cells, layers, and stored records without
+  flattening.
+- Use `GDSDIFF_NATIVE_CACHE_DIR` for cache overrides; the old alias is no
+  longer read.
 
 ## 0.1.0 - 2026-07-18
 
