@@ -104,6 +104,10 @@ def build_parser(
         help="Optional cache directory for extracted geometry, canonical IDs, and spatial indexes.",
     )
     parser.add_argument("--require-gpu", action="store_true", help="Return exit 2 if no GPU comparison ran, even if the CPU fallback completed.")
+    parser.add_argument(
+        "--require-gpu-diff", action="store_true",
+        help="Require a complete CUDA exact diff, including coverage, source inventory, and allowances. Never fall back to a CPU diff.",
+    )
     parser.add_argument("--quiet", action="store_true")
     return parser
 
@@ -145,10 +149,12 @@ def _main(
         return 2
     try:
         json_report_path, diff_gds_path, markdown_path, exact_diff_markdown_path = _resolve_artifact_paths(args)
+        if args.require_gpu_diff and args.force_geometry_prefilter:
+            raise ValueError("--require-gpu-diff cannot use --force-geometry-prefilter")
         evidence_engine = _resolve_evidence_engine(
             args.evidence_engine,
             args.backend,
-            require_gpu=args.require_gpu,
+            require_gpu=args.require_gpu or args.require_gpu_diff,
             neutral_fallback=general_output,
         )
         allowed_regions = tuple(parse_allowed_region(value) for value in args.allow_region) + tuple(
@@ -168,6 +174,7 @@ def _main(
             failure_policy=args.failure_policy,
             geometry_cache_dir=args.geometry_cache_dir,
             require_gpu=args.require_gpu,
+            require_gpu_diff=args.require_gpu_diff,
         )
         result = compare_gds_files(
             config,

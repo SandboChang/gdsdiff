@@ -12,6 +12,7 @@ from .geometry import polygon_bbox, polygon_twice_area
 from .polygon_components import (
     LayerSideMergeStats,
     PolygonComponent,
+    _component_bbox_contact_groups,
     _component_sort_key,
     _fragment_sort_key,
     _merge_layer_side_fragments_with_stats,
@@ -293,29 +294,6 @@ def _merge_contacting_source_components(components: tuple[PolygonComponent, ...]
                 )
             )
     return tuple(sorted(merged, key=_component_sort_key))
-
-
-def _component_bbox_contact_groups(components: tuple[PolygonComponent, ...]) -> tuple[tuple[int, ...], ...]:
-    bboxes = tuple(component.bbox for component in components)
-    remaining = set(range(len(components)))
-    groups: list[tuple[int, ...]] = []
-    while remaining:
-        seed = remaining.pop()
-        group = {seed}
-        stack = [seed]
-        while stack:
-            left = stack.pop()
-            touched = [right for right in remaining if _bbox_contact(bboxes[left], bboxes[right])]
-            for right in touched:
-                remaining.remove(right)
-                group.add(right)
-                stack.append(right)
-        groups.append(tuple(sorted(group)))
-    return tuple(sorted(groups))
-
-
-def _bbox_contact(left: tuple[int, int, int, int], right: tuple[int, int, int, int]) -> bool:
-    return max(left[0], right[0]) <= min(left[2], right[2]) and max(left[1], right[1]) <= min(left[3], right[3])
 
 
 def _normalized_component_key(component: PolygonComponent, origin: Point) -> tuple[object, ...]:
@@ -837,7 +815,8 @@ def _segment_splits(segments: tuple[_SegmentRecord, ...]) -> tuple[tuple[float, 
         left_bbox = bboxes[left_index]
         left_dx = left.stop[0] - left.start[0]
         left_dy = left.stop[1] - left.start[1]
-        for right_index in ordered_indices[left_order_index + 1 :]:
+        for right_order_index in range(left_order_index + 1, len(ordered_indices)):
+            right_index = ordered_indices[right_order_index]
             right_bbox = bboxes[right_index]
             if right_bbox[0] > left_bbox[2]:
                 break

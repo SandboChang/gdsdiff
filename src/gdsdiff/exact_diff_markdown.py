@@ -6,7 +6,8 @@ from collections import Counter, defaultdict
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Iterable, Mapping
+from tempfile import TemporaryDirectory
+from typing import Callable, Iterable, Mapping
 
 from .exact_oracle import format_twice_area
 from .geometry import PolygonBuffer, polygon_bbox, polygon_twice_area
@@ -55,6 +56,17 @@ class PolygonInventoryDelta:
         return tuple(sorted({(record.layer, record.datatype) for record in self.removed + self.added}))
 
 
+@dataclass(frozen=True)
+class _PackedInventorySummary:
+    removed_count: int
+    added_count: int
+    layers: tuple[tuple[int, int, int, int, int, int], ...]
+
+    @property
+    def changed_count(self) -> int:
+        return self.removed_count + self.added_count
+
+
 def build_polygon_inventory_delta(old_buffer: PolygonBuffer, new_buffer: PolygonBuffer) -> PolygonInventoryDelta:
     return _inventory_delta_for_indices(
         old_buffer, range(old_buffer.polygon_count), new_buffer, range(new_buffer.polygon_count),
@@ -99,15 +111,15 @@ def build_polygon_inventory_delta_from_record_delta(
         count = int(record_delta.counts[row])
         representative_index = int(record_delta.representative_indices[row])
         if int(record_delta.directions[row]) == 1:
-            removed.extend(
-                _polygon_inventory_record(old_buffer, representative_index, DifferenceDirection.REMOVAL)
-                for _ in range(count)
-            )
+            removed.extend((_polygon_inventory_record(old_buffer, representative_index, DifferenceDirection.REMOVAL),) * count)
         else:
-            added.extend(
-                _polygon_inventory_record(new_buffer, representative_index, DifferenceDirection.ADDITION)
-                for _ in range(count)
-            )
+            added.extend((_polygon_inventory_record(new_buffer, representative_index, DifferenceDirection.ADDITION),) * count)
+    if getattr(record_delta, "exact_multiset_verified", False):
+        # Counts already came from a full-vertex multiset reduction.
+        return PolygonInventoryDelta(
+            removed=tuple(sorted(removed, key=_inventory_sort_key)),
+            added=tuple(sorted(added, key=_inventory_sort_key)),
+        )
     return _polygon_inventory_delta_from_records(removed, added)
 
 
@@ -150,13 +162,15 @@ def render_exact_diff_markdown(
     vertex_sidecar_path: str | Path | None = None,
     sidecar_refs: Mapping[object, str] | None = None,
     generated_at: datetime | None = None,
+    _packed_inventory: _PackedInventorySummary | None = None,
 ) -> str:
     """Render a deterministic, LLM-friendly Markdown diff from classified exact components."""
     generated_at = generated_at or datetime.now(timezone.utc)
     components = _components(policy_result)
     shown_components = components if component_limit is None else components[: max(component_limit, 0)]
     coverage_twice_area = _coverage_twice_area(components)
-    inventory_changed = polygon_inventory_delta is not None and polygon_inventory_delta.changed_count > 0
+    inventory_summary = polygon_inventory_delta if _packed_inventory is None else _packed_inventory
+    inventory_changed = inventory_summary is not None and inventory_summary.changed_count > 0
     evidence_status = _neutral_evidence_status(
         coverage_twice_area=coverage_twice_area,
         inventory_changed=inventory_changed,
@@ -182,7 +196,7 @@ def render_exact_diff_markdown(
         f"- layer_count: `{len(policy_result.layers)}`",
         f"- coverage_component_count: `{len(components)}`",
         f"- component_count: `{len(components)}`",
-        f"- polygon_inventory_delta_count: `{polygon_inventory_delta.changed_count if polygon_inventory_delta is not None else 'not-recorded'}`",
+        f"- polygon_inventory_delta_count: `{inventory_summary.changed_count if inventory_summary is not None else 'not-recorded'}`",
         f"- vertex_sidecar_path: `{sidecar_path_text}`",
         "",
     ]
@@ -199,7 +213,7 @@ def render_exact_diff_markdown(
         _render_agent_minimal_read(
             policy_result,
             components,
-            polygon_inventory_delta=polygon_inventory_delta,
+            polygon_inventory_delta=inventory_summary,
             digest_component_limit=DEFAULT_DIGEST_COMPONENT_LIMIT,
             exact_verification_complete=exact_verification_complete,
         )
@@ -225,24 +239,30 @@ def render_exact_diff_markdown(
                 sidecar_refs=sidecar_refs,
             )
         )
-    if component_limit is not None and len(components) > len(shown_components):
-        lines.extend(
-            [
-                "",
-                "## Truncation",
-                "",
-                f"- omitted_component_count: `{len(components) - len(shown_components)}`",
-                "- note: rerun with no component limit to obtain every polygon-level component.",
-            ]
-        )
+    if _packed_inventory is not None:
+        lines.extend(_render_packed_inventory_header(_packed_inventory, coverage_twice_area))
+    else:
+        lines.extend(_component_truncation(len(components), len(shown_components)))
     return "\n".join(lines) + "\n"
+
+
+def _component_truncation(count: int, shown: int) -> list[str]:
+    if count <= shown:
+        return []
+    return [
+        "",
+        "## Truncation",
+        "",
+        f"- omitted_component_count: `{count - shown}`",
+        "- note: rerun with no component limit to obtain every polygon-level component.",
+    ]
 
 
 def _render_agent_minimal_read(
     policy_result: PolicyClassificationResult,
     components: tuple[ClassifiedComponent, ...],
     *,
-    polygon_inventory_delta: PolygonInventoryDelta | None,
+    polygon_inventory_delta: PolygonInventoryDelta | _PackedInventorySummary | None,
     digest_component_limit: int,
     exact_verification_complete: bool,
 ) -> list[str]:
@@ -441,6 +461,44 @@ def write_exact_diff_markdown(
     return ExactDiffMarkdownWriteResult(path=path, component_count=len(_components(policy_result)), vertex_sidecar_path=sidecar_path)
 
 
+def _write_packed_exact_diff_markdown(
+    policy: PolicyClassificationResult,
+    path: str | Path,
+    *,
+    title: str,
+    source_mode: str,
+    inventory: _PackedInventorySummary,
+    append_inventory: Callable[[Path, Path, int], None],
+    generated_at: datetime | None = None,
+) -> ExactDiffMarkdownWriteResult:
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    sidecar = _default_vertex_sidecar_path(path)
+    for target in (path, sidecar):
+        if target.is_dir():
+            raise IsADirectoryError(target)
+    count = sum(len(layer.expected_components) + len(layer.unexpected_components) for layer in policy.layers)
+    with TemporaryDirectory(dir=path.parent, prefix=".gdsdiff-evidence-") as directory:
+        temp_md, temp_sidecar = Path(directory) / "diff.md", Path(directory) / "vertices.jsonl"
+        refs = _write_vertex_sidecar(policy, polygon_inventory_delta=None, path=temp_sidecar)
+        temp_md.write_text(
+            render_exact_diff_markdown(
+                policy, title=title, source_mode=source_mode, vertex_sidecar_path=sidecar, sidecar_refs=refs,
+                _packed_inventory=inventory, generated_at=generated_at,
+            ),
+            encoding="utf-8",
+        )
+        if inventory.changed_count:
+            append_inventory(temp_md, temp_sidecar, DEFAULT_VERTEX_INLINE_LIMIT)
+        ending = ([""] if inventory.changed_count else []) + _component_truncation(count, DEFAULT_COMPONENT_RECORD_LIMIT)
+        if ending:
+            with temp_md.open("a", encoding="utf-8") as handle:
+                handle.write("\n".join(ending) + "\n")
+        temp_sidecar.replace(sidecar)
+        temp_md.replace(path)
+    return ExactDiffMarkdownWriteResult(path, count, sidecar)
+
+
 def _render_layer_summary(policy_result: PolicyClassificationResult) -> list[str]:
     lines = ["## Layer Summary", ""]
     if not policy_result.layers:
@@ -485,30 +543,14 @@ def _render_polygon_inventory_delta(
     records = tuple(sorted(delta.removed + delta.added, key=_inventory_sort_key))
     shown_records = records if inventory_limit is None else records[: max(inventory_limit, 0)]
     coverage_area = policy_result.expected_twice_area + policy_result.unexpected_twice_area
-    lines = [
-        "## Input Polygon Inventory Delta",
-        "",
-        "This section compares source polygon records before boolean union/XOR. It is intended to expose split, merge, fracture, or vertex-order-level input changes that may have zero physical coverage difference.",
-        "",
-        f"- removed_polygon_records: `{len(delta.removed)}`",
-        f"- added_polygon_records: `{len(delta.added)}`",
-        f"- changed_polygon_records: `{delta.changed_count}`",
-        f"- exact_coverage_xor_area_dbu2: `{format_twice_area(coverage_area)}`",
-    ]
-    lines.append(f"- coverage_equal_but_inventory_changed: `{str(delta.changed_count > 0 and coverage_area == 0).lower()}`")
-    lines.append("")
+    lines = _inventory_heading(len(delta.removed), len(delta.added), coverage_area)
     lines.extend(_render_inventory_layer_summary(delta))
     if not records:
         lines.extend(["No input polygon inventory changes were found.", ""])
         return lines
     lines.extend(["### Polygon Record Changes", ""])
     if detail_mode == "compact":
-        lines.extend(
-            [
-                "| index | direction | layer | datatype | bbox_dbu | area_dbu2 | vertex_count | sidecar_id | points_sha256 | omitted_vertices | vertices_preview_dbu |",
-                "|---:|---|---:|---:|---|---:|---:|---|---|---:|---|",
-            ]
-        )
+        lines.extend(_INVENTORY_COLUMNS)
         for index, record in enumerate(shown_records, start=1):
             points = record.points if vertex_limit is None else record.points[: max(vertex_limit, 0)]
             omitted = len(record.points) - len(points)
@@ -584,13 +626,52 @@ def _render_polygon_inventory_delta(
     return lines
 
 
-def _render_inventory_layer_summary(delta: PolygonInventoryDelta) -> list[str]:
-    lines = [
-        "### Inventory Layer Summary",
+_INVENTORY_COLUMNS = (
+    "| index | direction | layer | datatype | bbox_dbu | area_dbu2 | vertex_count | sidecar_id | points_sha256 | omitted_vertices | vertices_preview_dbu |",
+    "|---:|---|---:|---:|---|---:|---:|---|---|---:|---|",
+)
+_INVENTORY_LAYER_COLUMNS = (
+    "### Inventory Layer Summary",
+    "",
+    "| layer | datatype | removed_records | added_records | removed_area_dbu2 | added_area_dbu2 |",
+    "|---:|---:|---:|---:|---:|---:|",
+)
+
+
+def _inventory_heading(removed: int, added: int, coverage_area: int) -> list[str]:
+    return [
+        "## Input Polygon Inventory Delta",
         "",
-        "| layer | datatype | removed_records | added_records | removed_area_dbu2 | added_area_dbu2 |",
-        "|---:|---:|---:|---:|---:|---:|",
+        "This section compares source polygon records before boolean union/XOR. It is intended to expose split, merge, fracture, or vertex-order-level input changes that may have zero physical coverage difference.",
+        "",
+        f"- removed_polygon_records: `{removed}`",
+        f"- added_polygon_records: `{added}`",
+        f"- changed_polygon_records: `{removed + added}`",
+        f"- exact_coverage_xor_area_dbu2: `{format_twice_area(coverage_area)}`",
+        f"- coverage_equal_but_inventory_changed: `{str(removed + added > 0 and coverage_area == 0).lower()}`",
+        "",
     ]
+
+
+def _render_packed_inventory_header(summary: _PackedInventorySummary, coverage_area: int) -> list[str]:
+    lines = _inventory_heading(summary.removed_count, summary.added_count, coverage_area)
+    lines.extend(_INVENTORY_LAYER_COLUMNS)
+    for layer, datatype, removed, added, removed_area, added_area in summary.layers:
+        lines.append(
+            f"| {layer} | {datatype} | {removed} | {added} | {format_twice_area(removed_area)} | {format_twice_area(added_area)} |"
+        )
+    if not summary.layers:
+        lines.append("| - | - | 0 | 0 | 0 | 0 |")
+    lines.append("")
+    if summary.changed_count:
+        lines.extend(["### Polygon Record Changes", "", *_INVENTORY_COLUMNS])
+    else:
+        lines.extend(["No input polygon inventory changes were found.", ""])
+    return lines
+
+
+def _render_inventory_layer_summary(delta: PolygonInventoryDelta) -> list[str]:
+    lines = list(_INVENTORY_LAYER_COLUMNS)
     for layer, datatype in delta.layers:
         removed = tuple(record for record in delta.removed if record.layer == layer and record.datatype == datatype)
         added = tuple(record for record in delta.added if record.layer == layer and record.datatype == datatype)

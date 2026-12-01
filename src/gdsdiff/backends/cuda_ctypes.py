@@ -60,6 +60,7 @@ class _CPolygonRecordDeltaResult(ctypes.Structure):
         ("reduced_key_count", ctypes.c_uint64),
         ("cuda_kernel_count", ctypes.c_uint64),
         ("cuda_event_elapsed_ms", ctypes.c_float),
+        ("exact_multiset_verified", ctypes.c_uint32),
         ("h2d_upload_s", ctypes.c_double),
     ]
 
@@ -97,6 +98,39 @@ class _CContextOverlapPairsResult(ctypes.Structure):
     ]
 
 
+class _COrthogonalGroup(ctypes.Structure):
+    _fields_ = [(name, ctypes.c_uint32) for name in (
+        "error", "arc_count", "edge_count", "contour_count", "hole_count", "fragment_count", "vertex_count",
+    )]
+
+
+class _COrthogonalFragment(ctypes.Structure):
+    _fields_ = [
+        ("twice_area", ctypes.c_int64),
+        ("bbox", ctypes.c_int32 * 4),
+        ("count", ctypes.c_uint32),
+        ("direction", ctypes.c_int32),
+    ]
+
+
+@dataclass(frozen=True)
+class CudaOrthogonalGroup:
+    error: int
+    edge_count: int
+    contour_count: int
+    hole_count: int
+    fragments: tuple[tuple[int, DiffFragment], ...]
+
+
+@dataclass(frozen=True)
+class CudaOrthogonalBatch:
+    groups: tuple[CudaOrthogonalGroup, ...]
+    arrange_event_s: float
+    trace_event_s: float
+    hole_event_s: float
+    transferred_bytes: int
+
+
 @dataclass(frozen=True)
 class _PackedBuffer:
     bboxes: np.ndarray
@@ -132,6 +166,7 @@ class CudaPolygonRecordDelta:
     cuda_event_elapsed_s: float
     transferred_bytes: int
     h2d_upload_s: float = 0.0
+    exact_multiset_verified: bool = False
 
     @property
     def record_count(self) -> int:
@@ -294,6 +329,7 @@ def run_cuda_polygon_record_delta(old_buffer: PolygonBuffer, new_buffer: Polygon
             cuda_event_elapsed_s=float(result.cuda_event_elapsed_ms) / 1000.0,
             transferred_bytes=_polygon_record_transfer_bytes(old_packed, new_packed),
             h2d_upload_s=float(result.h2d_upload_s),
+            exact_multiset_verified=bool(result.exact_multiset_verified),
         )
     finally:
         library.gds_cuda_free_polygon_record_delta_result(ctypes.byref(result))
@@ -712,6 +748,76 @@ def run_cuda_boundary_loops_from_edges(edges: np.ndarray) -> CudaBoundaryLoopRes
         library.gds_cuda_free_boundary_loop_result(ctypes.byref(result))
 
 
+def run_cuda_orthogonal_batch(
+    points: np.ndarray,
+    offsets: np.ndarray,
+    groups: np.ndarray,
+    sides: np.ndarray,
+    *,
+    intersection: bool = False,
+) -> CudaOrthogonalBatch:
+    if points.dtype != np.int32 or points.ndim != 2 or points.shape[1] != 2:
+        raise ValueError("orthogonal vertices must be an (N, 2) int32 array of local coordinates")
+    if offsets.dtype != np.uint32 or groups.dtype != np.uint32 or sides.dtype != np.uint8:
+        raise ValueError("invalid orthogonal offset or side array type")
+    if any(array.ndim != 1 for array in (offsets, groups, sides)) or len(offsets) != len(sides) + 1:
+        raise ValueError("invalid orthogonal offset or side array shape")
+    points, offsets, groups, sides = map(np.ascontiguousarray, (points, offsets, groups, sides))
+    count = len(groups) - 1
+    if count <= 0 or not 0 < len(points) <= 262_144 or len(sides) > len(points) or count > len(sides):
+        raise ValueError("invalid orthogonal batch size")
+    stats = (_COrthogonalGroup * count)()
+    records = (_COrthogonalFragment * len(points))()
+    output = np.empty((8 * len(points), 2), dtype=np.int32)
+    timings = (ctypes.c_float * 3)()
+    library = _load_library()
+    status = library.gds_cuda_orthogonal_coverage(
+        _ptr_i32(points), _ptr_u32(offsets), _ptr_u32(groups),
+        sides.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)), len(points), len(sides), count,
+        int(intersection), stats, _ptr_i32(output), records, timings,
+    )
+    if status:
+        message = library.gds_cuda_last_error()
+        raise CudaCtypesUnavailable(message.decode("utf-8") if message else "CUDA orthogonal coverage failed")
+    transferred = points.nbytes + offsets.nbytes + groups.nbytes + sides.nbytes + ctypes.sizeof(stats)
+    results = []
+    for g, summary in enumerate(stats):
+        fragments = []
+        if not summary.error:
+            start = int(offsets[int(groups[g])])
+            cursor = 8 * start
+            for i in range(summary.fragment_count):
+                record = records[start + i]
+                stop = cursor + record.count
+                fragment = DiffFragment(
+                    points=tuple(map(tuple, output[cursor:stop].tolist())),
+                    bbox=tuple(record.bbox), twice_area=record.twice_area,
+                )
+                fragments.append((record.direction, fragment))
+                cursor = stop
+            transferred += ctypes.sizeof(_COrthogonalFragment) * summary.fragment_count + 8 * summary.vertex_count
+        results.append(CudaOrthogonalGroup(
+            summary.error, summary.edge_count, summary.contour_count, summary.hole_count, tuple(fragments),
+        ))
+    return CudaOrthogonalBatch(tuple(results), *(t / 1000 for t in timings), int(transferred))
+
+
+def run_cuda_bbox_groups(bboxes: np.ndarray, *, touching: bool) -> tuple[np.ndarray, int, float, int]:
+    boxes = np.ascontiguousarray(bboxes, dtype=np.int64)
+    if boxes.ndim != 2 or boxes.shape[1] != 4 or not 2 <= len(boxes) <= 1 << 24:
+        raise ValueError("invalid CUDA bbox grouping shape")
+    roots = np.empty(len(boxes), dtype=np.uint32)
+    launches, elapsed_ms = ctypes.c_uint32(), ctypes.c_float()
+    library = _load_library()
+    status = library.gds_cuda_bbox_groups(
+        _ptr_i64(boxes), len(boxes), int(touching), _ptr_u32(roots), ctypes.byref(launches), ctypes.byref(elapsed_ms),
+    )
+    if status:
+        message = library.gds_cuda_last_error()
+        raise CudaCtypesUnavailable(message.decode("utf-8") if message else "CUDA bbox grouping failed")
+    return roots, launches.value, elapsed_ms.value / 1000, int(boxes.nbytes + roots.nbytes)
+
+
 def run_cuda_axis_aligned_boundary_edges_from_fragments(fragments: tuple[DiffFragment, ...]) -> CudaBoundaryEdgesResult:
     library = _load_library()
     vertices, offsets = _pack_diff_fragments(fragments)
@@ -769,6 +875,8 @@ def run_cuda_context_overlap_pairs(
     polygon_bboxes: np.ndarray,
     polygon_layers: np.ndarray,
     polygon_datatypes: np.ndarray,
+    *,
+    touching: bool = False,
 ) -> CudaContextOverlapPairs:
     library = _load_library()
     component_bboxes = np.ascontiguousarray(component_bboxes, dtype=np.int64)
@@ -797,6 +905,7 @@ def run_cuda_context_overlap_pairs(
         _ptr_i32(polygon_layers),
         _ptr_i32(polygon_datatypes),
         ctypes.c_uint64(polygon_count),
+        int(touching),
         ctypes.byref(result),
     )
     if status != 0:
@@ -1096,6 +1205,18 @@ def _load_library() -> ctypes.CDLL:
     library.gds_cuda_boundary_loops_from_edges.restype = ctypes.c_int
     library.gds_cuda_free_boundary_loop_result.argtypes = [ctypes.POINTER(_CBoundaryLoopResult)]
     library.gds_cuda_free_boundary_loop_result.restype = None
+    library.gds_cuda_bbox_groups.argtypes = [
+        ctypes.POINTER(ctypes.c_int64), ctypes.c_uint32, ctypes.c_uint32, ctypes.POINTER(ctypes.c_uint32),
+        ctypes.POINTER(ctypes.c_uint32), ctypes.POINTER(ctypes.c_float),
+    ]
+    library.gds_cuda_bbox_groups.restype = ctypes.c_int
+    library.gds_cuda_orthogonal_coverage.argtypes = [
+        ctypes.POINTER(ctypes.c_int32), ctypes.POINTER(ctypes.c_uint32), ctypes.POINTER(ctypes.c_uint32),
+        ctypes.POINTER(ctypes.c_uint8), ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32,
+        ctypes.POINTER(_COrthogonalGroup), ctypes.POINTER(ctypes.c_int32),
+        ctypes.POINTER(_COrthogonalFragment), ctypes.POINTER(ctypes.c_float),
+    ]
+    library.gds_cuda_orthogonal_coverage.restype = ctypes.c_int
     library.gds_cuda_axis_aligned_boundary_edges_from_polygons.argtypes = [
         ctypes.POINTER(ctypes.c_int64),
         ctypes.POINTER(ctypes.c_uint64),
@@ -1121,6 +1242,7 @@ def _load_library() -> ctypes.CDLL:
         ctypes.POINTER(ctypes.c_int32),
         ctypes.POINTER(ctypes.c_int32),
         ctypes.c_uint64,
+        ctypes.c_uint32,
         ctypes.POINTER(_CContextOverlapPairsResult),
     ]
     library.gds_cuda_context_overlap_pairs.restype = ctypes.c_int
@@ -1262,7 +1384,7 @@ def _library_path() -> Path:
     build_key = _cuda_build_key()
     return ensure_cached_native_library(
         "_gds_compare_cuda_ctypes.so",
-        sources=(_source_path(),),
+        sources=_source_paths(),
         build_key=build_key,
         builder=_build_library,
     )
@@ -1279,7 +1401,7 @@ def _prepared_cuda_library_path_cached(
     build_key: tuple[str, ...], cache_directory: str
 ) -> Path:
     return content_addressed_library_path(
-        "_gds_compare_cuda_ctypes.so", sources=(_source_path(),), build_key=build_key
+        "_gds_compare_cuda_ctypes.so", sources=_source_paths(), build_key=build_key
     )
 
 
@@ -1299,3 +1421,8 @@ def _cuda_build_key() -> tuple[str, ...]:
 
 def _source_path() -> Path:
     return Path(__file__).resolve().parents[1] / "native_src" / "gdsdiff" / "cuda_ctypes.cu"
+
+
+def _source_paths() -> tuple[Path, ...]:
+    source = _source_path()
+    return source, source.with_name("cuda_orthogonal.cuh")

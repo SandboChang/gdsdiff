@@ -12,11 +12,13 @@
 #include <thrust/scan.h>
 #include <thrust/sort.h>
 #include <thrust/transform.h>
+#include <thrust/transform_reduce.h>
 #include <thrust/tuple.h>
 #include <thrust/unique.h>
 
 #include <algorithm>
 #include <chrono>
+#include <climits>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
@@ -28,6 +30,8 @@
 #include <string>
 #include <tuple>
 #include <vector>
+
+#include "cuda_orthogonal.cuh"
 
 namespace {
 
@@ -408,6 +412,31 @@ struct PolygonCountPairAdd {
     }
 };
 
+struct PolygonDeltaRow {
+    PolygonRecordKey key;
+    std::uint8_t direction;
+    std::uint64_t count;
+    std::uint64_t representative_index;
+};
+
+struct EmptyPolygonDelta {
+    __host__ __device__ bool operator()(const PolygonDeltaRow& row) const { return row.count == 0; }
+};
+
+struct PolygonDeltaCount {
+    __host__ __device__ std::uint64_t operator()(const PolygonDeltaRow& row) const { return row.count; }
+};
+
+__global__ void emit_polygon_delta_rows(const PolygonRecordKey* keys, const PolygonCountPair* pairs,
+                                        std::uint64_t count, PolygonDeltaRow* rows) {
+    const std::uint64_t i = static_cast<std::uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= count) return;
+    const auto p = pairs[i];
+    rows[i] = p.old_count > p.new_count
+        ? PolygonDeltaRow{keys[i], kOldSide, p.old_count - p.new_count, p.old_index}
+        : PolygonDeltaRow{keys[i], kNewSide, p.new_count - p.old_count, p.new_index};
+}
+
 __device__ std::uint64_t fnv1a_u64_device(std::uint64_t hash, std::uint64_t value) {
     constexpr std::uint64_t prime = 1099511628211ull;
     for (int i = 0; i < 8; ++i) {
@@ -459,6 +488,52 @@ __device__ bool sequence_less_device(
         }
     }
     return false;
+}
+
+__device__ void least_cycle_device(const std::int64_t* xy, std::uint64_t start, std::uint64_t count,
+                                   std::uint64_t& best, bool& forward) {
+    for (std::uint64_t i = 1; i < count; ++i) {
+        if (sequence_less_device(xy, start, count, i, true, best, forward)) { best = i; forward = true; }
+    }
+    for (std::uint64_t i = 0; i < count; ++i) {
+        if (sequence_less_device(xy, start, count, i, false, best, forward)) { best = i; forward = false; }
+    }
+}
+
+__device__ bool full_polygon_records_equal(const std::int64_t* a, std::uint64_t a0, const std::int64_t* b,
+                                            std::uint64_t b0, std::uint64_t count, bool canonical) {
+    std::uint64_t i = 0;
+    for (; i < count; ++i) {
+        if (a[2 * (a0 + i)] != b[2 * (b0 + i)] || a[2 * (a0 + i) + 1] != b[2 * (b0 + i) + 1]) break;
+    }
+    if (i == count || !canonical) return i == count;
+    std::uint64_t ac = 0, bc = 0;
+    bool af = true, bf = true;
+    least_cycle_device(a, a0, count, ac, af);
+    least_cycle_device(b, b0, count, bc, bf);
+    for (i = 0; i < count; ++i) {
+        const auto ai = sequence_index_device(a0, count, ac, i, af);
+        const auto bi = sequence_index_device(b0, count, bc, i, bf);
+        if (a[2 * ai] != b[2 * bi] || a[2 * ai + 1] != b[2 * bi + 1]) return false;
+    }
+    return true;
+}
+
+// Each sorted key run must be homogeneous in the original vertices before
+// reducing counts. A hash collision declines the result instead of hiding it.
+__global__ void verify_polygon_record_keys(const PolygonSideRecord* records, std::uint64_t count,
+                                          const std::int64_t* old_xy, const std::uint64_t* old_offsets,
+                                          const std::int64_t* new_xy, const std::uint64_t* new_offsets,
+                                          unsigned* conflict) {
+    const std::uint64_t i = static_cast<std::uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (!i || i >= count) return;
+    const auto& a = records[i - 1];
+    const auto& b = records[i];
+    if (!(a.key == b.key)) return;
+    const bool old_a = a.side == kOldSide, old_b = b.side == kOldSide;
+    if (!full_polygon_records_equal(old_a ? old_xy : new_xy, (old_a ? old_offsets : new_offsets)[a.index],
+                                   old_b ? old_xy : new_xy, (old_b ? old_offsets : new_offsets)[b.index],
+                                   a.key.vertex_count, a.key.flags == 0)) atomicOr(conflict, 1u);
 }
 
 __device__ bool is_axis_aligned_bbox_rectangle_device(
@@ -515,20 +590,7 @@ __device__ void canonical_polygon_hash_device(
     }
     std::uint64_t best_candidate = 0;
     bool best_forward = true;
-    if (flags == 0 && count > 0) {
-        for (std::uint64_t candidate = 1; candidate < count; ++candidate) {
-            if (sequence_less_device(vertices_xy, start, count, candidate, true, best_candidate, best_forward)) {
-                best_candidate = candidate;
-                best_forward = true;
-            }
-        }
-        for (std::uint64_t candidate = 0; candidate < count; ++candidate) {
-            if (sequence_less_device(vertices_xy, start, count, candidate, false, best_candidate, best_forward)) {
-                best_candidate = candidate;
-                best_forward = false;
-            }
-        }
-    }
+    if (flags == 0 && count > 0) least_cycle_device(vertices_xy, start, count, best_candidate, best_forward);
     for (std::uint64_t step = 0; step < count; ++step) {
         const std::uint64_t vertex = flags == 0
             ? sequence_index_device(start, count, best_candidate, step, best_forward)
@@ -2349,6 +2411,91 @@ __global__ void split_free_required_kernel(
 constexpr int kContextThreads = 256;
 constexpr std::uint64_t kContextTileSize = 4096;
 
+struct GroupBox {
+    std::int64_t x0, y0, x1, y1;
+
+    __device__ bool contact(const GroupBox& b, bool touching) const {
+        const auto left = max(x0, b.x0), right = min(x1, b.x1);
+        const auto bottom = max(y0, b.y0), top = min(y1, b.y1);
+        return touching ? left <= right && bottom <= top : left < right && bottom < top;
+    }
+};
+
+struct GroupBoxRef {
+    GroupBox box;
+    unsigned index;
+
+    __host__ __device__ bool operator<(const GroupBoxRef& b) const {
+        if (box.x0 != b.box.x0) return box.x0 < b.box.x0;
+        if (box.y0 != b.box.y0) return box.y0 < b.box.y0;
+        return index < b.index;
+    }
+};
+
+__global__ void prepare_group_boxes(const GroupBox* boxes, unsigned count, GroupBoxRef* refs, unsigned* roots) {
+    const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < count) { refs[i] = {boxes[i], i}; roots[i] = i; }
+}
+
+__global__ void group_box_leaves(const GroupBoxRef* refs, unsigned count, unsigned size, GroupBox* tree) {
+    const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < size) tree[size + i] = i < count ? refs[i].box : GroupBox{INT64_MAX, INT64_MAX, INT64_MIN, INT64_MIN};
+}
+
+__global__ void group_box_level(GroupBox* tree, unsigned size) {
+    const unsigned i = blockIdx.x * blockDim.x + threadIdx.x + size;
+    if (i >= 2 * size) return;
+    const GroupBox a = tree[2 * i], b = tree[2 * i + 1];
+    tree[i] = {min(a.x0, b.x0), min(a.y0, b.y0), max(a.x1, b.x1), max(a.y1, b.y1)};
+}
+
+__device__ unsigned group_root(unsigned* roots, unsigned index) {
+    while (true) {
+        const unsigned parent = atomicAdd(&roots[index], 0u);
+        if (index == parent) return index;
+        const auto grandparent = atomicAdd(&roots[parent], 0u);
+        if (grandparent < parent) atomicMin(&roots[index], grandparent);
+        index = parent;
+    }
+}
+
+__device__ void unite_boxes(unsigned* roots, unsigned a, unsigned b) {
+    while (true) {
+        a = group_root(roots, a);
+        b = group_root(roots, b);
+        if (a == b) return;
+        const unsigned high = max(a, b);
+        if (atomicCAS(&roots[high], high, min(a, b)) == high) return;
+    }
+}
+
+__device__ unsigned next_box_node(unsigned node) {
+    do { if ((node & 1) == 0) return node + 1; } while ((node /= 2) != 0);
+    return 0;
+}
+
+__global__ void merge_group_boxes(const GroupBoxRef* refs, unsigned count, const GroupBox* tree,
+                                  unsigned size, bool touching, unsigned* roots) {
+    const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= count) return;
+    const GroupBoxRef ref = refs[i];
+    for (unsigned node = 1; node;) {
+        if (!ref.box.contact(tree[node], touching)) { node = next_box_node(node); continue; }
+        if (node < size) { node *= 2; continue; }
+        const unsigned j = node - size;
+        if (j > i && j < count) unite_boxes(roots, ref.index, refs[j].index);
+        node = next_box_node(node);
+    }
+}
+
+__global__ void emit_group_roots(const unsigned* parents, unsigned count, unsigned* result) {
+    const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= count) return;
+    unsigned root = i;
+    while (parents[root] != root) root = parents[root];
+    result[i] = root;
+}
+
 template <bool Emit>
 __global__ void context_overlap_tile_kernel(
     const std::int64_t* component_bboxes,
@@ -2360,6 +2507,7 @@ __global__ void context_overlap_tile_kernel(
     std::uint64_t polygon_count,
     std::uint64_t tiles_per_component,
     std::uint64_t tile_count,
+    bool touching,
     std::uint64_t* counts,
     const std::uint64_t* offsets,
     std::uint64_t* out_component_indices,
@@ -2386,7 +2534,9 @@ __global__ void context_overlap_tile_kernel(
             unsigned hit = 0;
             if (polygon < end_polygon && polygon_layers[polygon] == layer && polygon_datatypes[polygon] == datatype) {
                 const auto* pb = polygon_bboxes + polygon * 4;
-                hit = pb[2] > cb[0] && cb[2] > pb[0] && max(pb[1], cb[1]) < min(pb[3], cb[3]);
+                const auto x0 = max(pb[0], cb[0]), x1 = min(pb[2], cb[2]);
+                const auto y0 = max(pb[1], cb[1]), y1 = min(pb[3], cb[3]);
+                hit = touching ? x0 <= x1 && y0 <= y1 : pb[2] > cb[0] && cb[2] > pb[0] && y0 < y1;
             }
             if constexpr (Emit) {
                 unsigned rank = 0;
@@ -2583,6 +2733,7 @@ struct GdsCudaPolygonRecordDeltaResult {
     std::uint64_t reduced_key_count;
     std::uint64_t cuda_kernel_count;
     float cuda_event_elapsed_ms;
+    std::uint32_t exact_multiset_verified;
     double h2d_upload_s;
 };
 
@@ -2615,6 +2766,138 @@ struct GdsCudaContextOverlapPairsResult {
 
 const char* gds_cuda_last_error() {
     return g_last_error.c_str();
+}
+
+int gds_cuda_bbox_groups(const std::int64_t* boxes, unsigned count, unsigned touching, unsigned* roots,
+                         unsigned* launches, float* elapsed_ms) {
+    cudaEvent_t start = nullptr, stop = nullptr;
+    try {
+        if (!boxes || !roots || !launches || !elapsed_ms || count < 2 || count > (1u << 24)) {
+            throw std::invalid_argument("invalid CUDA bbox grouping input size");
+        }
+        unsigned size = 1;
+        while (size < count) size *= 2;
+        DeviceBuffer<GroupBox> d_boxes(count), tree(2 * size);
+        DeviceBuffer<unsigned> parents(count), result(count);
+        thrust::device_vector<GroupBoxRef> refs(count);
+        auto* sorted = thrust::raw_pointer_cast(refs.data());
+        static_assert(sizeof(GroupBox) == sizeof(std::int64_t) * 4);
+        check_cuda(cudaMemcpy(d_boxes.get(), boxes, sizeof(GroupBox) * count, cudaMemcpyHostToDevice), "upload grouping boxes");
+        check_cuda(cudaEventCreate(&start), "create bbox grouping start event");
+        check_cuda(cudaEventCreate(&stop), "create bbox grouping stop event");
+        check_cuda(cudaEventRecord(start), "start bbox grouping");
+        const unsigned blocks = (count + 255) / 256;
+        prepare_group_boxes<<<blocks, 256>>>(d_boxes.get(), count, sorted, parents.get());
+        check_cuda(cudaGetLastError(), "launch bbox group packing");
+        thrust::sort(refs.begin(), refs.end());
+        group_box_leaves<<<(size + 255) / 256, 256>>>(sorted, count, size, tree.get());
+        check_cuda(cudaGetLastError(), "launch bbox group index leaves");
+        *launches = 4;
+        for (unsigned level = size / 2; level; level /= 2) {
+            group_box_level<<<(level + 255) / 256, 256>>>(tree.get(), level);
+            check_cuda(cudaGetLastError(), "launch bbox group index level");
+            ++*launches;
+        }
+        merge_group_boxes<<<blocks, 256>>>(sorted, count, tree.get(), size, touching != 0, parents.get());
+        check_cuda(cudaGetLastError(), "launch bbox grouping");
+        emit_group_roots<<<blocks, 256>>>(parents.get(), count, result.get());
+        check_cuda(cudaGetLastError(), "launch bbox group emission");
+        check_cuda(cudaEventRecord(stop), "finish bbox grouping");
+        check_cuda(cudaEventSynchronize(stop), "synchronize bbox grouping");
+        check_cuda(cudaEventElapsedTime(elapsed_ms, start, stop), "measure bbox grouping events");
+        check_cuda(cudaMemcpy(roots, result.get(), sizeof(unsigned) * count, cudaMemcpyDeviceToHost), "read bbox group labels");
+        cudaEventDestroy(stop); cudaEventDestroy(start);
+        g_last_error.clear();
+        return 0;
+    } catch (const std::exception& exc) {
+        if (stop) cudaEventDestroy(stop);
+        if (start) cudaEventDestroy(start);
+        g_last_error = exc.what();
+        return 1;
+    }
+}
+
+int gds_cuda_orthogonal_coverage(
+    const orthogonal_coverage::Point* points, const unsigned* offsets, const unsigned* groups,
+    const unsigned char* sides, unsigned vertex_count, unsigned polygon_count, unsigned group_count,
+    unsigned intersection, orthogonal_coverage::Group* stats, orthogonal_coverage::Point* output,
+    orthogonal_coverage::Fragment* fragments, float* elapsed_ms) {
+    using namespace orthogonal_coverage;
+    cudaEvent_t events[4]{};
+    try {
+        if (!points || !offsets || !groups || !sides || !stats || !output || !fragments || !elapsed_ms ||
+            !group_count || group_count > polygon_count || polygon_count > vertex_count ||
+            vertex_count > kBatchVertexLimit || groups[0] || groups[group_count] != polygon_count ||
+            offsets[0] || offsets[polygon_count] != vertex_count) {
+            throw std::invalid_argument("invalid CUDA orthogonal coverage buffers");
+        }
+        for (unsigned i = 0; i < polygon_count; ++i) {
+            if (offsets[i] >= offsets[i + 1]) throw std::invalid_argument("invalid polygon offsets");
+        }
+        for (unsigned i = 0; i < group_count; ++i) {
+            if (groups[i] >= groups[i + 1] || groups[i + 1] > polygon_count ||
+                offsets[groups[i + 1]] - offsets[groups[i]] > kGroupVertexLimit) {
+                throw std::invalid_argument("invalid CUDA orthogonal coverage group size");
+            }
+        }
+
+        DeviceBuffer<Point> d_points(vertex_count), d_loops(kArcFactor * vertex_count), d_output(kOutputFactor * vertex_count);
+        DeviceBuffer<unsigned> d_offsets(polygon_count + 1), d_groups(group_count + 1);
+        DeviceBuffer<unsigned char> d_sides(polygon_count);
+        DeviceBuffer<Poly> d_polys(polygon_count);
+        thrust::device_vector<PolyRef> refs(polygon_count);
+        PolyRef* d_refs = thrust::raw_pointer_cast(refs.data());
+        DeviceBuffer<Box> d_boxes(4 * polygon_count);
+        DeviceBuffer<Arc> d_arcs(kArcFactor * vertex_count);
+        DeviceBuffer<int> d_next(kArcFactor * vertex_count);
+        DeviceBuffer<Contour> d_contours(vertex_count);
+        DeviceBuffer<Fragment> d_fragments(vertex_count);
+        DeviceBuffer<Group> d_stats(group_count);
+        check_cuda(cudaMemcpy(d_points.get(), points, sizeof(Point) * vertex_count, cudaMemcpyHostToDevice), "upload orthogonal vertices");
+        check_cuda(cudaMemcpy(d_offsets.get(), offsets, sizeof(unsigned) * (polygon_count + 1), cudaMemcpyHostToDevice), "upload orthogonal polygon offsets");
+        check_cuda(cudaMemcpy(d_groups.get(), groups, sizeof(unsigned) * (group_count + 1), cudaMemcpyHostToDevice), "upload orthogonal group offsets");
+        check_cuda(cudaMemcpy(d_sides.get(), sides, polygon_count, cudaMemcpyHostToDevice), "upload orthogonal polygon sides");
+        check_cuda(cudaMemset(d_stats.get(), 0, sizeof(Group) * group_count), "clear orthogonal stats");
+        for (auto& event : events) check_cuda(cudaEventCreate(&event), "create orthogonal CUDA event");
+        check_cuda(cudaEventRecord(events[0]), "start orthogonal arrangement");
+        prepare<<<group_count, 64>>>(d_points.get(), d_offsets.get(), d_groups.get(), d_sides.get(), d_polys.get(), d_refs, d_stats.get());
+        check_cuda(cudaGetLastError(), "launch orthogonal input preparation");
+        thrust::sort(refs.begin(), refs.end());
+        build_index<<<group_count, 64>>>(d_polys.get(), d_refs, d_groups.get(), d_stats.get(), d_boxes.get());
+        check_cuda(cudaGetLastError(), "launch orthogonal polygon index");
+        arrange<<<(vertex_count + 127) / 128, 128>>>(d_points.get(), d_offsets.get(), d_groups.get(), d_sides.get(),
+            d_polys.get(), d_refs, d_boxes.get(), polygon_count, vertex_count, intersection != 0, d_arcs.get(), d_stats.get());
+        check_cuda(cudaGetLastError(), "launch orthogonal edge arrangement");
+        check_cuda(cudaEventRecord(events[1]), "finish orthogonal arrangement");
+        constexpr unsigned threads = 32;
+        const unsigned blocks = (group_count + threads - 1) / threads;
+        trace<<<blocks, threads>>>(d_offsets.get(), d_groups.get(), group_count, d_arcs.get(), d_next.get(), d_loops.get(), d_contours.get(), d_stats.get());
+        check_cuda(cudaGetLastError(), "launch orthogonal contour trace");
+        check_cuda(cudaEventRecord(events[2]), "finish orthogonal contour trace");
+        resolve<<<blocks, threads>>>(d_offsets.get(), d_groups.get(), group_count, d_loops.get(), d_contours.get(), d_output.get(), d_fragments.get(), d_stats.get());
+        check_cuda(cudaGetLastError(), "launch orthogonal hole assembly");
+        check_cuda(cudaEventRecord(events[3]), "finish orthogonal hole assembly");
+        check_cuda(cudaEventSynchronize(events[3]), "synchronize orthogonal coverage");
+        for (int i = 0; i < 3; ++i) {
+            check_cuda(cudaEventElapsedTime(elapsed_ms + i, events[i], events[i + 1]), "measure orthogonal CUDA event time");
+        }
+        check_cuda(cudaMemcpy(stats, d_stats.get(), sizeof(Group) * group_count, cudaMemcpyDeviceToHost), "read orthogonal stats");
+        for (unsigned g = 0; g < group_count; ++g) {
+            if (stats[g].error || !stats[g].fragment_count) continue;
+            const unsigned first = offsets[groups[g]];
+            check_cuda(cudaMemcpy(output + kOutputFactor * first, d_output.get() + kOutputFactor * first,
+                                  sizeof(Point) * stats[g].vertex_count, cudaMemcpyDeviceToHost), "read orthogonal vertices");
+            check_cuda(cudaMemcpy(fragments + first, d_fragments.get() + first,
+                                  sizeof(Fragment) * stats[g].fragment_count, cudaMemcpyDeviceToHost), "read orthogonal fragments");
+        }
+        for (auto& event : events) cudaEventDestroy(event);
+        g_last_error.clear();
+        return 0;
+    } catch (const std::exception& exc) {
+        for (auto& event : events) if (event) cudaEventDestroy(event);
+        g_last_error = exc.what();
+        return 1;
+    }
 }
 
 int gds_cuda_release_device_memory() {
@@ -2860,6 +3143,17 @@ int gds_cuda_polygon_record_delta(
         result->cuda_kernel_count = (old_count ? 1 : 0) + (new_count ? 1 : 0);
 
         thrust::sort(records.begin(), records.end(), PolygonSideRecordLess{});
+        DeviceBuffer<unsigned> conflict(1);
+        check_cuda(cudaMemset(conflict.get(), 0, sizeof(unsigned)), "clear polygon key conflict flag");
+        verify_polygon_record_keys<<<(total_count + threads - 1) / threads, threads>>>(
+            thrust::raw_pointer_cast(records.data()), total_count, d_old_vertices.get(), d_old_offsets.get(),
+            d_new_vertices.get(), d_new_offsets.get(), conflict.get());
+        check_cuda(cudaGetLastError(), "launch full polygon record check");
+        ++result->cuda_kernel_count;
+        unsigned conflict_found = 0;
+        check_cuda(cudaMemcpy(&conflict_found, conflict.get(), sizeof(unsigned), cudaMemcpyDeviceToHost), "read polygon key conflict flag");
+        if (conflict_found) throw std::runtime_error("CUDA polygon keys group different full vertex sequences");
+        result->exact_multiset_verified = 1;
         thrust::device_vector<PolygonRecordKey> keys(total_count);
         thrust::device_vector<PolygonCountPair> pairs(total_count);
         thrust::transform(records.begin(), records.end(), keys.begin(), PolygonRecordToKey{});
@@ -2879,30 +3173,22 @@ int gds_cuda_polygon_record_delta(
         reduced_pairs.resize(reduced_count);
         result->reduced_key_count = reduced_count;
 
+        thrust::device_vector<PolygonDeltaRow> delta_rows(reduced_count);
+        emit_polygon_delta_rows<<<(reduced_count + threads - 1) / threads, threads>>>(
+            thrust::raw_pointer_cast(reduced_keys.data()), thrust::raw_pointer_cast(reduced_pairs.data()),
+            reduced_count, thrust::raw_pointer_cast(delta_rows.data()));
+        check_cuda(cudaGetLastError(), "launch polygon delta emission");
+        ++result->cuda_kernel_count;
+        const auto emitted_end = thrust::remove_if(delta_rows.begin(), delta_rows.end(), EmptyPolygonDelta{});
+        const auto changed = thrust::transform_reduce(delta_rows.begin(), emitted_end, PolygonDeltaCount{},
+                                                       std::uint64_t{0}, thrust::plus<std::uint64_t>{});
+        result->matched_record_count = (total_count - changed) / 2;
+        result->record_count = emitted_end - delta_rows.begin();
         check_cuda(cudaEventRecord(event_stop), "record polygon delta stop event");
         check_cuda(cudaEventSynchronize(event_stop), "synchronize polygon delta stop event");
         check_cuda(cudaEventElapsedTime(&result->cuda_event_elapsed_ms, event_start, event_stop), "measure polygon delta elapsed time");
 
-        thrust::host_vector<PolygonRecordKey> host_keys = reduced_keys;
-        thrust::host_vector<PolygonCountPair> host_pairs = reduced_pairs;
-        struct HostDelta {
-            PolygonRecordKey key;
-            std::uint8_t direction;
-            std::uint64_t count;
-            std::uint64_t representative_index;
-        };
-        std::vector<HostDelta> deltas;
-        for (std::size_t i = 0; i < host_keys.size(); ++i) {
-            const auto old_side_count = host_pairs[i].old_count;
-            const auto new_side_count = host_pairs[i].new_count;
-            result->matched_record_count += std::min(old_side_count, new_side_count);
-            if (old_side_count > new_side_count) {
-                deltas.push_back(HostDelta{host_keys[i], kOldSide, old_side_count - new_side_count, host_pairs[i].old_index});
-            } else if (new_side_count > old_side_count) {
-                deltas.push_back(HostDelta{host_keys[i], kNewSide, new_side_count - old_side_count, host_pairs[i].new_index});
-            }
-        }
-        result->record_count = deltas.size();
+        const thrust::host_vector<PolygonDeltaRow> deltas(delta_rows.begin(), emitted_end);
         if (!deltas.empty()) {
             result->layers = static_cast<std::int32_t*>(std::malloc(sizeof(std::int32_t) * deltas.size()));
             result->datatypes = static_cast<std::int32_t*>(std::malloc(sizeof(std::int32_t) * deltas.size()));
@@ -4338,6 +4624,7 @@ int gds_cuda_context_overlap_pairs(
     const std::int32_t* polygon_layers,
     const std::int32_t* polygon_datatypes,
     std::uint64_t polygon_count,
+    unsigned touching,
     GdsCudaContextOverlapPairsResult* result) {
     cudaEvent_t event_start = nullptr;
     cudaEvent_t event_stop = nullptr;
@@ -4390,7 +4677,7 @@ int gds_cuda_context_overlap_pairs(
             d_polygon_layers.get(),
             d_polygon_datatypes.get(),
             polygon_count,
-            tiles_per_component, tile_count, d_counts.get(), nullptr, nullptr, nullptr);
+            tiles_per_component, tile_count, touching != 0, d_counts.get(), nullptr, nullptr, nullptr);
         check_cuda(cudaGetLastError(), "launch context overlap count kernel");
 
         thrust::device_ptr<std::uint64_t> counts_begin(d_counts.get());
@@ -4421,7 +4708,7 @@ int gds_cuda_context_overlap_pairs(
                 d_polygon_layers.get(),
                 d_polygon_datatypes.get(),
                 polygon_count,
-                tiles_per_component, tile_count, d_counts.get(), thrust::raw_pointer_cast(d_offsets.data()),
+                tiles_per_component, tile_count, touching != 0, d_counts.get(), thrust::raw_pointer_cast(d_offsets.data()),
                 d_component_indices.get(),
                 d_polygon_indices.get());
             check_cuda(cudaGetLastError(), "launch context overlap emit kernel");

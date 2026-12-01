@@ -70,6 +70,37 @@ class ExactLayerTask:
     partition: str = "layer"
 
 
+def _run_unsplit_checked_oracle(old: PolygonBuffer, new: PolygonBuffer) -> ExactOracleResult:
+    """Independent reference for CUDA: no stripes, windows, or source reduction."""
+    import gdstk
+
+    if gdstk.__version__ != "1.0.1":
+        raise ValueError("CUDA exact audit needs GDSTK 1.0.1")
+    old_indices = {layer: np.flatnonzero(old.layer_ids == index) for layer, index in old.layer_table.index_by_layer.items()}
+    new_indices = {layer: np.flatnonzero(new.layer_ids == index) for layer, index in new.layer_table.index_by_layer.items()}
+    diffs = []
+    for layer in sorted(old_indices.keys() | new_indices.keys()):
+        indices = (old_indices.get(layer, ()), new_indices.get(layer, ()))
+        bounds = [buffer.bboxes[ids, :2].min(axis=0).tolist() for buffer, ids in zip((old, new), indices) if len(ids)]
+        origin = tuple(map(min, zip(*bounds))) if bounds else (0, 0)
+
+        def polygons(buffer, ids):
+            shift = np.asarray(origin, dtype=np.int64)
+            return [
+                gdstk.Polygon(buffer.polygon_vertices(i) - shift, layer=layer.layer, datatype=layer.datatype)
+                for i in ids
+            ]
+
+        a, b = (polygons(buffer, ids) for buffer, ids in zip((old, new), indices))
+        options = {"precision": 1.0, "stage": "unsplit-audit", "layer": layer}
+        left = _fragments_from_gdstk(_checked_gdstk_boolean(a, b, "not", **options), origin)
+        right = _fragments_from_gdstk(_checked_gdstk_boolean(b, a, "not", **options), origin)
+        left, right = _cancel_symmetric_direction_fragments(left, right)
+        diffs.append(LayerExactDiff(layer, left, right, tuple(sorted(left + right, key=_fragment_sort_key))))
+        del a, b
+    return ExactOracleResult(tuple(diffs))
+
+
 def run_full_exact_oracle(
     old_buffer: PolygonBuffer,
     new_buffer: PolygonBuffer,

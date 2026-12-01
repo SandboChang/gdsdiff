@@ -50,8 +50,10 @@ from .geometry import PolygonBuffer
 from .hierarchy import compare_hierarchy
 from .multiprocessing_support import mark_portable_process_worker, portable_process_context
 from .native import discover_native_capabilities
+from .orthogonal_coverage import classify_cuda_orthogonal_allowances, run_cuda_orthogonal_coverage
 from .policy import PolicyClassificationResult, classify_exact_differences
 from .polygon_components import (
+    _BBoxGroupingStats,
     add_overlapping_context_to_components,
     build_record_delta_surplus_components,
     exact_result_from_component_quads,
@@ -180,30 +182,40 @@ def compare_gds_files(
     exact = exact or config.evidence_engine == EvidenceEngine.GDSTK_ORACLE
     if config.require_gpu and exact:
         raise ValueError("require_gpu cannot be combined with exact CPU-only comparison")
-    backend_info = _select_backend(config, exact=exact)
+    if config.require_gpu_diff and (exact or use_structural_guard or use_native_geometry_guard
+                                    or exact_component_backend != "none" or verify_exact_after_fast):
+        raise ValueError("require_gpu_diff cannot use CPU-only evidence or prefilter options")
     with _collect_boolean_diagnostics() as diagnostics:
-        try:
-            result = _compare_gds_files(
-                config,
-                backend_info=backend_info,
-                diff_gds_path=diff_gds_path,
-                markdown_path=markdown_path,
-                exact_diff_markdown_path=exact_diff_markdown_path,
-                exact=exact,
-                verify_exact_after_fast=verify_exact_after_fast,
-                audit_cpu_oracle=audit_cpu_oracle,
-                use_fast_shortcuts=use_fast_shortcuts,
-                use_structural_guard=use_structural_guard,
-                use_native_geometry_guard=use_native_geometry_guard,
-                exact_component_backend=exact_component_backend,
-                command=command,
-                start=start,
-            )
-        except _BooleanEvidenceError as exc:
-            result = _incomplete_boolean_comparison(
-                config, exc, backend_info=backend_info | {"exact_mode": exact}, command=command, start=start,
-                markdown_path=markdown_path, exact_diff_markdown_path=exact_diff_markdown_path,
-            )
+        if config.require_gpu_diff:
+            from .cuda_diff import _compare_cuda_exact
+
+            result = _compare_cuda_exact(config, diff_gds_path=diff_gds_path, markdown_path=markdown_path,
+                                         exact_diff_markdown_path=exact_diff_markdown_path,
+                                         audit_cpu_oracle=audit_cpu_oracle, command=command, start=start)
+        else:
+            backend_info = _select_backend(config, exact=exact)
+            try:
+                result = _compare_gds_files(
+                    config,
+                    backend_info=backend_info,
+                    diff_gds_path=diff_gds_path,
+                    markdown_path=markdown_path,
+                    exact_diff_markdown_path=exact_diff_markdown_path,
+                    exact=exact,
+                    verify_exact_after_fast=verify_exact_after_fast,
+                    audit_cpu_oracle=audit_cpu_oracle,
+                    use_fast_shortcuts=use_fast_shortcuts,
+                    use_structural_guard=use_structural_guard,
+                    use_native_geometry_guard=use_native_geometry_guard,
+                    exact_component_backend=exact_component_backend,
+                    command=command,
+                    start=start,
+                )
+            except _BooleanEvidenceError as exc:
+                result = _incomplete_boolean_comparison(
+                    config, exc, backend_info=backend_info | {"exact_mode": exact}, command=command, start=start,
+                    markdown_path=markdown_path, exact_diff_markdown_path=exact_diff_markdown_path,
+                )
 
     exact_fallback = diagnostics.attach(result.report.exact_fallback)
     if json_report_path is None and exact_fallback is result.report.exact_fallback:
@@ -1120,6 +1132,7 @@ def _gpu_failure_cpu_fallback(
     record_delta=None,
     cpu_failure: Exception | None = None,
     allow_verified_sparse: bool = False,
+    orthogonal_coverage: dict[str, object] | None = None,
 ) -> CompareRunResult:
     fallback_start = perf_counter()
     verification = None
@@ -1233,7 +1246,7 @@ def _gpu_failure_cpu_fallback(
             "window_count": 0,
             "escalated_layers": [],
             "failures": failures,
-        },
+        } | ({"cuda_orthogonal_coverage": orthogonal_coverage | {"used": False}} if orthogonal_coverage is not None else {}),
         layers=layers,
         allowed_policy=policy_result.effective_policy,
         unexpected_summary={key: policy_summary[key] for key in ("expected_area_dbu2", "unexpected_area_dbu2")},
@@ -1281,6 +1294,12 @@ def _try_gpu_polygon_evidence_path(
     surplus_result = None
     surplus_probe_source = None
     polygon_fragment_exact_result = None
+    orthogonal_attempt = None
+    orthogonal_complete = False
+    orthogonal_stats = None
+    orthogonal_policy_stats = None
+    orthogonal_policy = None
+    surplus_bbox_grouping = None
     polygon_component_area = None
     context_build = None
     polygon_inventory_delta = None
@@ -1527,7 +1546,10 @@ def _try_gpu_polygon_evidence_path(
                     try:
                         component_area_start = perf_counter()
                         component_build_start = perf_counter()
-                        component_build = build_record_delta_surplus_components(old_native.buffer, new_native.buffer, record_delta)
+                        surplus_bbox_grouping = _BBoxGroupingStats() if gpu_name == Backend.CUDA.value else None
+                        component_build = build_record_delta_surplus_components(
+                            old_native.buffer, new_native.buffer, record_delta, cuda_grouping=surplus_bbox_grouping,
+                        )
                         timings["polygon_component_build_s"] = perf_counter() - component_build_start
                         context_build_start = perf_counter()
                         context_build = add_overlapping_context_to_components(
@@ -1535,20 +1557,48 @@ def _try_gpu_polygon_evidence_path(
                             new_native.buffer,
                             component_build.components,
                             preferred_accelerator=_record_delta_accelerator(record_delta),
+                            touching=gpu_name == Backend.CUDA.value,
                         )
                         timings["polygon_context_build_s"] = perf_counter() - context_build_start
                         if context_build.stats.context_index_backend.startswith(("cuda", "metal")):
                             timings["gpu_context_index_s"] = context_build.stats.context_index_s
                         assembly_start = perf_counter()
-                        assembled = exact_result_from_source_edges(
-                            context_build.components,
-                            exact_on_nested=sparse_coverage_after_nested if try_sparse else None,
-                        )
+                        if (
+                            gpu_name == Backend.CUDA.value and context_build.components
+                            and old_native.oracle_reuse_eligible and new_native.oracle_reuse_eligible
+                        ):
+                            try:
+                                orthogonal_attempt = run_cuda_orthogonal_coverage(
+                                    context_build.components, old_native.buffer, new_native.buffer,
+                                    record_delta=record_delta,
+                                    memory_budget_bytes=config.memory_budget_bytes,
+                                )
+                            except CudaCtypesUnavailable as exc:
+                                orthogonal_stats = {"backend": "cuda", "failure": str(exc)}
+                            else:
+                                orthogonal_stats = orthogonal_attempt.stats
+                                timings["cuda_orthogonal_coverage_s"] = perf_counter() - assembly_start
+                                rejected = orthogonal_stats["unresolved_reasons"]
+                                if rejected.keys() - {"nonorthogonal-boundary", "group-vertex-budget"}:
+                                    raise ValueError(f"CUDA orthogonal coverage declined: {rejected}")
+                            timings["cuda_orthogonal_coverage_s"] = perf_counter() - assembly_start
+                        orthogonal_complete = orthogonal_attempt is not None and orthogonal_attempt.exact_result is not None
+                        if orthogonal_complete:
+                            polygon_fragment_exact_result = orthogonal_attempt.exact_result
+                            assembled = None
+                        else:
+                            assembled = exact_result_from_source_edges(
+                                context_build.components,
+                                exact_on_nested=sparse_coverage_after_nested if try_sparse else None,
+                            )
                         coverage_end = perf_counter()
                         sparse_s = timings["native_sparse_coverage_s"]
                         timings["boundary_loop_assembly_s"] = coverage_end - assembly_start - sparse_s
                         timings["gpu_polygon_component_area_s"] = coverage_end - component_area_start - sparse_s
-                        if isinstance(assembled, ExactOracleResult):
+                        if orthogonal_complete:
+                            if "exterior_proof_s" in orthogonal_stats:
+                                timings["cuda_orthogonal_exterior_proof_s"] = orthogonal_stats["exterior_proof_s"]
+                        elif isinstance(assembled, ExactOracleResult):
                             sparse_exact_result = assembled
                         else:
                             source_edge_result = assembled
@@ -1568,6 +1618,7 @@ def _try_gpu_polygon_evidence_path(
                             warnings=_release_polygon_gpu(gpu_name, timings),
                             native_inputs=(old_input, new_input),
                             record_delta=record_delta,
+                            orthogonal_coverage=orthogonal_stats,
                             command=command,
                             start=start,
                             **output_paths,
@@ -1697,6 +1748,16 @@ def _try_gpu_polygon_evidence_path(
                         "exact_boundary_loops_available": True,
                         "source_edge_arrangement": source_edge_result.stats.to_json(),
                     }
+        if orthogonal_complete and config.allowed_regions:
+            policy_start = perf_counter()
+            try:
+                orthogonal_policy, orthogonal_policy_stats = classify_cuda_orthogonal_allowances(
+                    polygon_fragment_exact_result, config.allowed_regions, failure_policy=config.failure_policy,
+                    memory_budget_bytes=config.memory_budget_bytes,
+                )
+            except (CudaCtypesUnavailable, MemoryError, OSError, TypeError, ValueError, OverflowError) as exc:
+                orthogonal_policy_stats = {"backend": "cuda", "failure": str(exc) or type(exc).__name__}
+            timings["cuda_orthogonal_policy_s"] = perf_counter() - policy_start
         gpu_work_performed = _gpu_primary_work_performed(coverage_result, record_delta)
         if not gpu_cleaned:
             cleanup_warnings = _release_polygon_gpu(gpu_name, timings)
@@ -1712,7 +1773,7 @@ def _try_gpu_polygon_evidence_path(
         elif polygon_fragment_exact_result is not None:
             exact_result = polygon_fragment_exact_result
             exact_complete = True
-            layer_exact_status = "gpu-polygon-source-edge-records"
+            layer_exact_status = "complete" if orthogonal_complete else "gpu-polygon-source-edge-records"
         elif surplus_result is not None:
             exact_result = surplus_result.exact_result
             exact_complete = surplus_result.stats.coverage_exact_proven
@@ -1720,7 +1781,9 @@ def _try_gpu_polygon_evidence_path(
         if layer_exact_status is not None:
             policy_start = perf_counter()
             try:
-                policy_result = classify_exact_differences(exact_result, config.allowed_regions, failure_policy=config.failure_policy)
+                policy_result = orthogonal_policy if orthogonal_policy is not None else classify_exact_differences(
+                    exact_result, config.allowed_regions, failure_policy=config.failure_policy,
+                )
             except _BooleanEvidenceError as exc:
                 timings["policy_classification_s"] += perf_counter() - policy_start
                 return _gpu_failure_cpu_fallback(
@@ -1755,6 +1818,8 @@ def _try_gpu_polygon_evidence_path(
             if verified_sparse is not None
             else "CUDA compared source records; gdstk computed exact coverage from aligned sparse native polygon buffers."
             if sparse_exact_result is not None
+            else "CUDA computed orthogonal directional coverage and packed holes. See the stage evidence for host and device work."
+            if orthogonal_complete
             else f"{str(record_delta_accelerator).upper()} source-edge evidence detected hole-like topology; final exact evidence was corrected with the CPU gdstk oracle while GPU source-record and context evidence were retained."
             if polygon_fragment_exact_result is not None and source_edge_cpu_fallback is not None
             else f"{str(record_delta_accelerator).upper()} source-edge evidence path produced exact boundary records with GPU source-record deltas and GPU context indexing where supported; CPU retains loop stitching, hole handling, and Markdown formatting."
@@ -1783,6 +1848,8 @@ def _try_gpu_polygon_evidence_path(
             if coverage_result is not None and coverage_accelerator is not None
             else "gpu-polygon-cuda-record-delta-sparse-gdstk"
             if sparse_exact_result is not None
+            else "gpu-polygon-cuda-orthogonal-source-coverage"
+            if orthogonal_complete
             else f"gpu-polygon-{record_delta_accelerator}-source-edge-cpu-oracle-fallback"
             if polygon_fragment_exact_result is not None and source_edge_cpu_fallback is not None
             else f"gpu-polygon-{record_delta_accelerator}-source-edge-records"
@@ -1799,6 +1866,8 @@ def _try_gpu_polygon_evidence_path(
             if coverage_result is not None
             else "sparse-gdstk-complete"
             if sparse_exact_result is not None
+            else "orthogonal-source-coverage-complete"
+            if orthogonal_complete
             else "source-edge-cpu-oracle-corrected"
             if polygon_fragment_exact_result is not None and source_edge_cpu_fallback is not None
             else "source-edge-boundary-records-complete"
@@ -1835,12 +1904,21 @@ def _try_gpu_polygon_evidence_path(
             "gpu_record_delta_matched_count": record_delta.matched_record_count if record_delta is not None else 0,
             "gpu_record_delta_reduced_key_count": record_delta.reduced_key_count if record_delta is not None else 0,
             "gpu_record_delta_accelerator": record_delta_accelerator,
+            "gpu_record_delta_exact_multiset_verified": getattr(record_delta, "exact_multiset_verified", False),
             "gpu_coverage": coverage_result.stats.to_json() if coverage_result is not None else None,
             "canonical_surplus_coverage": surplus_result.stats.to_json() if surplus_result is not None else None,
             "surplus_probe_source": surplus_probe_source,
             "gpu_polygon_component_area": polygon_component_area,
             "source_edge_cpu_oracle_fallback": source_edge_cpu_fallback,
         }
+        if orthogonal_stats is not None:
+            exact_fallback["cuda_orthogonal_coverage"] = orthogonal_stats | {"used": orthogonal_complete}
+        if surplus_bbox_grouping is not None:
+            exact_fallback["surplus_bbox_grouping"] = surplus_bbox_grouping.to_json()
+        if orthogonal_policy_stats is not None:
+            exact_fallback["cuda_orthogonal_policy"] = orthogonal_policy_stats | {
+                "used": orthogonal_policy is not None,
+            }
         if sparse_exact_result is not None:
             exact_fallback["sparse_coverage"] = {
                 "engine": "gdstk",
@@ -1860,7 +1938,7 @@ def _try_gpu_polygon_evidence_path(
                     config,
                     exact_component_backend=audit_backend,
                     force_small_component_partition=True,
-                    include_inventory=verified_sparse is not None,
+                    include_inventory=verified_sparse is not None or orthogonal_complete,
                     allow_sparse_audit=True,
                     allow_verified_sparse=verified_sparse is not None,
                 )
@@ -1881,6 +1959,15 @@ def _try_gpu_polygon_evidence_path(
                 audit_summary = _verified_sparse_audit_summary(
                     exact_result, verified_sparse.inventory, verification,
                 )
+            elif orthogonal_complete:
+                audit_summary = _verified_sparse_audit_summary(exact_result, orthogonal_attempt.inventory, verification)
+                if orthogonal_policy is not None:
+                    policy_match = _classifications_match(policy_result, verification.policy_result)
+                    audit_summary["policy_match"] = policy_match
+                    if not policy_match:
+                        audit_summary["match"] = False
+                        audit_summary["mismatch_count"] += 1
+                        audit_summary["mismatches"] = [{"kind": "allowance-classification"}] + audit_summary["mismatches"][:19]
             else:
                 audit_summary = _exact_result_audit_summary(exact_result, verification.exact_result)
             if source_edge_cpu_verification is not None:
@@ -1904,6 +1991,12 @@ def _try_gpu_polygon_evidence_path(
                 and coverage_result is None
                 and polygon_fragment_exact_result is not None
             ):
+                if orthogonal_complete:
+                    native_oracle_audit_failed = True
+                    orthogonal_complete = False
+                    exact_fallback["cuda_orthogonal_coverage"]["used"] = False
+                    if orthogonal_policy_stats is not None:
+                        exact_fallback["cuda_orthogonal_policy"]["used"] = False
                 source_edge_cpu_fallback = {
                     "trigger": "cpu-oracle-audit-mismatch",
                     "reason": (
@@ -1941,7 +2034,11 @@ def _try_gpu_polygon_evidence_path(
                 warnings = warnings + ("CPU gdstk audit did not match GPU evidence; see exact_fallback.cpu_oracle_audit.",)
         if old_native is not None and new_native is not None and not native_oracle_audit_failed:
             inventory_start = perf_counter()
-            if verified_sparse is not None:
+            if orthogonal_complete:
+                polygon_inventory_delta = orthogonal_attempt.inventory
+                timings["polygon_inventory_delta_source"] = "verified-cuda-orthogonal-context"
+                timings["cuda_orthogonal_inventory_s"] = orthogonal_stats["inventory_s"]
+            elif verified_sparse is not None:
                 polygon_inventory_delta = verified_sparse.inventory
                 timings["polygon_inventory_delta_source"] = "verified-sparse-record-context"
             elif source_edge_cpu_verification is not None and source_edge_cpu_verification.polygon_inventory_delta is not None:
@@ -2080,7 +2177,8 @@ def _try_gpu_polygon_evidence_path(
                 surplus_result.stats.coverage_exact_proven if surplus_result is not None else False
             ),
             "gpu_coverage_engine": (
-                f"{coverage_result.stats.accelerator}-rect-coverage" if coverage_result is not None else None
+                f"{coverage_result.stats.accelerator}-rect-coverage" if coverage_result is not None
+                else "cuda-orthogonal-source-coverage" if orthogonal_complete else None
             ),
             "metal_coverage_engine": "metal-rect-coverage"
             if coverage_result is not None and coverage_result.stats.accelerator == "metal"
@@ -2138,7 +2236,9 @@ def _try_gpu_polygon_evidence_path(
         },
         timings=timings,
         warnings=warnings,
-        errors=warnings if native_oracle_audit_failed or (not audit_cpu_oracle and verified_sparse is None) else (),
+        errors=warnings if native_oracle_audit_failed or (
+            not audit_cpu_oracle and verified_sparse is None and not orthogonal_complete
+        ) else (),
         artifacts=artifacts,
         **neutral_fields,
         command=command,
@@ -2346,6 +2446,16 @@ def _verified_sparse_audit_summary(native_result, native_inventory, verification
         "truncated_mismatch_count": max(0, len(mismatches) - 20),
         "comparison": "full-integer-vertex-loops-and-inventory",
     }
+
+
+def _classifications_match(left: PolicyClassificationResult, right: PolicyClassificationResult) -> bool:
+    def records(result):
+        return Counter(
+            (c.layer, c.direction, c.classification, c.twice_area, _canonical_inventory_points(c.points))
+            for layer in result.layers for c in layer.components
+        )
+
+    return records(left) == records(right)
 
 
 def _exact_result_layer_audit_map(result: ExactOracleResult) -> dict[tuple[int, int], dict[str, object]]:

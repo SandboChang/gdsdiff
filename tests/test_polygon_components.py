@@ -672,7 +672,8 @@ def test_context_expansion_prefers_metal_context_pairs(tmp_path, monkeypatch):
     )
     preferred: list[str | None] = []
 
-    def fake_context_pairs(components, buffer, *, preferred_accelerator):
+    def fake_context_pairs(components, buffer, *, preferred_accelerator, touching=False):
+        assert not touching
         preferred.append(preferred_accelerator)
         return pc._ContextOverlapPairRun(
             component_indices=np.asarray([0], dtype=np.uint64),

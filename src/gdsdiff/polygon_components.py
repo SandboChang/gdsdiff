@@ -86,6 +86,18 @@ class PolygonComponentBuildResult:
     stats: PolygonComponentStats
 
 
+@dataclass
+class _BBoxGroupingStats:
+    cuda_tasks: int = 0
+    cuda_kernel_count: int = 0
+    cuda_event_s: float = 0.0
+    transferred_bytes: int = 0
+    cpu_tasks: int = 0
+
+    def to_json(self) -> dict[str, int | float]:
+        return dict(vars(self))
+
+
 @dataclass(frozen=True)
 class LayerSideMergeStats:
     input_fragment_count: int = 0
@@ -163,6 +175,8 @@ def build_record_delta_surplus_components(
     old_buffer: PolygonBuffer,
     new_buffer: PolygonBuffer,
     record_delta,
+    *,
+    cuda_grouping: _BBoxGroupingStats | None = None,
 ) -> PolygonComponentBuildResult:
     by_layer: dict[LayerSpec, list[ComponentPolygon]] = {}
     for row in range(record_delta.record_count):
@@ -188,7 +202,7 @@ def build_record_delta_surplus_components(
     components: list[PolygonComponent] = []
     for layer in sorted(by_layer):
         layer_polygons = tuple(by_layer[layer])
-        for component_indices in _polygon_components(layer_polygons):
+        for component_indices in _polygon_components(layer_polygons, cuda_grouping=cuda_grouping):
             components.append(
                 PolygonComponent(
                     layer=layer,
@@ -208,6 +222,7 @@ def add_overlapping_context_to_components(
     components: tuple[PolygonComponent, ...],
     *,
     preferred_accelerator: str | None = None,
+    touching: bool = False,
 ) -> PolygonComponentBuildResult:
     context_start = perf_counter()
     old_fragment_cache: dict[int, DiffFragment] = {}
@@ -218,8 +233,8 @@ def add_overlapping_context_to_components(
     new_source_indices = [
         {polygon.source_index for polygon in component.polygons if polygon.side == "new"} for component in components
     ]
-    old_pair_run = _try_accelerated_context_pairs(components, old_buffer, preferred_accelerator=preferred_accelerator)
-    new_pair_run = _try_accelerated_context_pairs(components, new_buffer, preferred_accelerator=preferred_accelerator)
+    old_pair_run = _try_accelerated_context_pairs(components, old_buffer, preferred_accelerator=preferred_accelerator, touching=touching)
+    new_pair_run = _try_accelerated_context_pairs(components, new_buffer, preferred_accelerator=preferred_accelerator, touching=touching)
     if old_pair_run is not None and new_pair_run is not None:
         expanded_polygons = [list(component.polygons) for component in components]
         _append_context_pairs(
@@ -279,7 +294,7 @@ def add_overlapping_context_to_components(
         component_bbox = component.bbox
         old_layer_id = old_layer_ids.get(component.layer)
         new_layer_id = new_layer_ids.get(component.layer)
-        for index in _overlapping_layer_indices(old_buffer, old_layer_indices, old_layer_id, component_bbox):
+        for index in _overlapping_layer_indices(old_buffer, old_layer_indices, old_layer_id, component_bbox, touching=touching):
             if index not in old_indices:
                 polygons.append(
                     ComponentPolygon(
@@ -289,7 +304,7 @@ def add_overlapping_context_to_components(
                         role="context",
                     )
                 )
-        for index in _overlapping_layer_indices(new_buffer, new_layer_indices, new_layer_id, component_bbox):
+        for index in _overlapping_layer_indices(new_buffer, new_layer_indices, new_layer_id, component_bbox, touching=touching):
             if index not in new_indices:
                 polygons.append(
                     ComponentPolygon(
@@ -311,18 +326,20 @@ def add_overlapping_context_to_components(
     )
 
 
-def _merge_touching_components_by_layer(components: tuple[PolygonComponent, ...]) -> tuple[PolygonComponent, ...]:
+def _merge_touching_components_by_layer(
+    components: tuple[PolygonComponent, ...], *, cuda_grouping: _BBoxGroupingStats | None = None,
+) -> tuple[PolygonComponent, ...]:
     by_layer: dict[LayerSpec, list[PolygonComponent]] = {}
     for component in components:
         by_layer.setdefault(component.layer, []).append(component)
     merged: list[PolygonComponent] = []
     for layer in sorted(by_layer):
         layer_components = tuple(sorted(by_layer[layer], key=_component_sort_key))
-        for group in _component_bbox_contact_groups(layer_components):
+        for group in _component_bbox_contact_groups(layer_components, cuda_grouping=cuda_grouping):
             polygons = {}
             for index in group:
                 for polygon in layer_components[index].polygons:
-                    polygons[(polygon.side, polygon.source_index, polygon.role, polygon.fragment.bbox)] = polygon
+                    polygons[(polygon.side, polygon.source_index)] = polygon
             merged.append(
                 PolygonComponent(
                     layer=layer,
@@ -332,26 +349,10 @@ def _merge_touching_components_by_layer(components: tuple[PolygonComponent, ...]
     return tuple(sorted(merged, key=_component_sort_key))
 
 
-def _component_bbox_contact_groups(components: tuple[PolygonComponent, ...]) -> tuple[tuple[int, ...], ...]:
-    remaining = set(range(len(components)))
-    groups: list[tuple[int, ...]] = []
-    while remaining:
-        seed = remaining.pop()
-        group = {seed}
-        stack = [seed]
-        while stack:
-            left = stack.pop()
-            touched = [
-                right
-                for right in remaining
-                if _bbox_contact(components[left].bbox, components[right].bbox)
-            ]
-            for right in touched:
-                remaining.remove(right)
-                group.add(right)
-                stack.append(right)
-        groups.append(tuple(sorted(group)))
-    return tuple(sorted(groups))
+def _component_bbox_contact_groups(
+    components: tuple[PolygonComponent, ...], *, cuda_grouping: _BBoxGroupingStats | None = None,
+) -> tuple[tuple[int, ...], ...]:
+    return _bbox_groups(tuple(component.bbox for component in components), touching=True, cuda_grouping=cuda_grouping)
 
 
 def exact_result_from_component_quads(
@@ -467,21 +468,22 @@ def _overlapping_layer_indices(
     indices_by_layer: dict[int, _LayerBBoxIndex],
     layer_id: int | None,
     bbox: tuple[int, int, int, int],
+    *,
+    touching: bool = False,
 ) -> tuple[int, ...]:
     if layer_id is None:
         return ()
     layer_index = indices_by_layer.get(layer_id)
     if layer_index is None or len(layer_index.indices) == 0:
         return ()
-    stop = int(np.searchsorted(layer_index.sorted_x0, bbox[2], side="left"))
+    stop = int(np.searchsorted(layer_index.sorted_x0, bbox[2], side="right" if touching else "left"))
     if stop == 0:
         return ()
     indices = layer_index.sorted_indices[:stop]
     bboxes = layer_index.sorted_bboxes[:stop]
-    mask = (
-        (bboxes[:, 2] > bbox[0])
-        & (np.maximum(bboxes[:, 1], bbox[1]) < np.minimum(bboxes[:, 3], bbox[3]))
-    )
+    y0 = np.maximum(bboxes[:, 1], bbox[1])
+    y1 = np.minimum(bboxes[:, 3], bbox[3])
+    mask = ((bboxes[:, 2] >= bbox[0]) & (y0 <= y1)) if touching else ((bboxes[:, 2] > bbox[0]) & (y0 < y1))
     return tuple(sorted(int(index) for index in indices[mask]))
 
 
@@ -490,7 +492,10 @@ def _try_accelerated_context_pairs(
     buffer: PolygonBuffer,
     *,
     preferred_accelerator: str | None,
+    touching: bool = False,
 ) -> _ContextOverlapPairRun | None:
+    if touching:
+        return _try_cuda_context_pairs(components, buffer, touching=True) if preferred_accelerator != "metal" else None
     if preferred_accelerator == "cuda":
         return _try_cuda_context_pairs(components, buffer)
     if preferred_accelerator == "metal":
@@ -501,6 +506,8 @@ def _try_accelerated_context_pairs(
 def _try_cuda_context_pairs(
     components: tuple[PolygonComponent, ...],
     buffer: PolygonBuffer,
+    *,
+    touching: bool = False,
 ) -> _ContextOverlapPairRun | None:
     if not components or buffer.polygon_count == 0:
         return _ContextOverlapPairRun(
@@ -520,6 +527,7 @@ def _try_cuda_context_pairs(
             buffer.bboxes,
             polygon_layers,
             polygon_datatypes,
+            touching=touching,
         )
         wall_s = perf_counter() - start
         return _ContextOverlapPairRun(
@@ -619,26 +627,70 @@ def _append_context_pairs(
         )
 
 
-def _polygon_components(polygons: tuple[ComponentPolygon, ...]) -> tuple[tuple[int, ...], ...]:
-    remaining = set(range(len(polygons)))
-    components: list[tuple[int, ...]] = []
-    while remaining:
-        seed = remaining.pop()
-        component = {seed}
-        stack = [seed]
-        while stack:
-            left = stack.pop()
-            touched = [
-                right
-                for right in remaining
-                if _positive_overlap(polygons[left].fragment.bbox, polygons[right].fragment.bbox)
-            ]
-            for right in touched:
-                remaining.remove(right)
-                component.add(right)
-                stack.append(right)
-        components.append(tuple(sorted(component)))
-    return tuple(sorted(components))
+def _polygon_components(
+    polygons: tuple[ComponentPolygon, ...], *, cuda_grouping: _BBoxGroupingStats | None = None,
+) -> tuple[tuple[int, ...], ...]:
+    return _bbox_groups(tuple(polygon.fragment.bbox for polygon in polygons), touching=False, cuda_grouping=cuda_grouping)
+
+
+def _bbox_groups(bboxes, *, touching: bool, cuda_grouping: _BBoxGroupingStats | None):
+    if len(bboxes) <= 1:
+        return ((0,),) if bboxes else ()
+    if cuda_grouping is not None:
+        from .backends.cuda_ctypes import CudaCtypesUnavailable, run_cuda_bbox_groups
+
+        try:
+            labels, kernels, event_s, transferred = run_cuda_bbox_groups(np.asarray(bboxes, dtype=np.int64), touching=touching)
+        except (CudaCtypesUnavailable, MemoryError, OSError, OverflowError, ValueError):
+            cuda_grouping.cpu_tasks += 1
+        else:
+            groups: dict[int, list[int]] = {}
+            for i, label in enumerate(labels.tolist()):
+                groups.setdefault(label, []).append(i)
+            cuda_grouping.cuda_tasks += 1
+            cuda_grouping.cuda_kernel_count += kernels
+            cuda_grouping.cuda_event_s += event_s
+            cuda_grouping.transferred_bytes += transferred
+            return tuple(map(tuple, groups.values()))
+    return _sweep_bbox_groups(bboxes, touching=touching)
+
+
+def _sweep_bbox_groups(bboxes, *, touching: bool) -> tuple[tuple[int, ...], ...]:
+    parent = list(range(len(bboxes)))
+    sizes = [1] * len(parent)
+    overlaps = _bbox_contact if touching else _positive_overlap
+
+    def root(index):
+        while parent[index] != index:
+            parent[index] = parent[parent[index]]
+            index = parent[index]
+        return index
+
+    active = []
+    for right in sorted(range(len(bboxes)), key=lambda index: bboxes[index][0]):
+        box = bboxes[right]
+        x0, y0, x1, y1 = box
+        if not touching and (x1 <= x0 or y1 <= y0):
+            continue
+        retained = []
+        for left in active:
+            candidate = bboxes[left]
+            if candidate[2] < x0 or (not touching and candidate[2] == x0):
+                continue
+            retained.append(left)
+            if overlaps(candidate, box):
+                a, b = root(left), root(right)
+                if a != b:
+                    if sizes[a] < sizes[b]:
+                        a, b = b, a
+                    parent[b] = a
+                    sizes[a] += sizes[b]
+        retained.append(right)
+        active = retained
+    groups: dict[int, list[int]] = {}
+    for index in range(len(parent)):
+        groups.setdefault(root(index), []).append(index)
+    return tuple(sorted(tuple(indices) for indices in groups.values()))
 
 
 def _component_stats(

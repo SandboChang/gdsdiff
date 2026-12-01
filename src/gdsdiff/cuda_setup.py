@@ -92,7 +92,7 @@ def inspect_cuda_toolchain() -> CudaToolchainReport:
     )
 
 
-def prepare_cuda() -> CudaPreparationReport:
+def prepare_cuda(*, exact_diff: bool = False) -> CudaPreparationReport:
     """Build the CUDA backend in the user cache and run a device smoke test."""
 
     try:
@@ -102,18 +102,28 @@ def prepare_cuda() -> CudaPreparationReport:
     if not toolchain.available:
         raise CudaPreparationError(toolchain.reason or "CUDA toolchain is unavailable")
     try:
-        from .backends.cuda_ctypes import compare_files_cuda, prepared_cuda_library_path
+        if exact_diff:
+            from .backends.cuda_exact import SweepTask, prepared_cuda_exact_library_path, run_cuda_sweep_tasks
 
-        library = prepared_cuda_library_path()
-        existed = library.is_file()
-        with tempfile.TemporaryDirectory(prefix="gdsdiff-cuda-smoke-") as directory:
-            left = Path(directory) / "left.bin"
-            right = Path(directory) / "right.bin"
-            left.write_bytes(b"gdsdiff-cuda-smoke")
-            right.write_bytes(b"gdsdiff-cuda-smoke")
-            result = compare_files_cuda(left, right)
-            if not result.same:
-                raise CudaPreparationError("CUDA smoke comparison returned a mismatch")
+            library = prepared_cuda_exact_library_path()
+            existed = library.is_file()
+            triangle = ((0, 0), (7, 0), (0, 5))
+            result = run_cuda_sweep_tasks((SweepTask((triangle,), (), (0, 0)),))
+            if result.statuses != (0,) or tuple(f.twice_area for f in result.tasks[0]) != (35,):
+                raise CudaPreparationError("CUDA exact sweep smoke comparison returned a mismatch")
+        else:
+            from .backends.cuda_ctypes import compare_files_cuda, prepared_cuda_library_path
+
+            library = prepared_cuda_library_path()
+            existed = library.is_file()
+            with tempfile.TemporaryDirectory(prefix="gdsdiff-cuda-smoke-") as directory:
+                left = Path(directory) / "left.bin"
+                right = Path(directory) / "right.bin"
+                left.write_bytes(b"gdsdiff-cuda-smoke")
+                right.write_bytes(b"gdsdiff-cuda-smoke")
+                result = compare_files_cuda(left, right)
+                if not result.same:
+                    raise CudaPreparationError("CUDA smoke comparison returned a mismatch")
     except CudaPreparationError:
         raise
     except Exception as exc:
@@ -136,9 +146,10 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     parser = argparse.ArgumentParser(prog="gdsdiff-prepare-cuda", description="Build and verify the optional gdsdiff CUDA backend.")
     parser.add_argument("--json", action="store_true", help="Emit a machine-readable report.")
+    parser.add_argument("--exact-diff", action="store_true", help="Prepare the strict resident diff engine instead.")
     args = parser.parse_args(argv)
     try:
-        report = prepare_cuda()
+        report = prepare_cuda(exact_diff=True) if args.exact_diff else prepare_cuda()
     except CudaPreparationError as exc:
         if args.json:
             print(json.dumps({"ready": False, "error": str(exc)}, indent=2, sort_keys=True))

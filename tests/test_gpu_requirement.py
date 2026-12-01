@@ -16,6 +16,7 @@ from gdsdiff.cli import main
 from gdsdiff.exact_diff_markdown import PolygonInventoryDelta, _canonical_inventory_points
 from gdsdiff.exact_oracle import _BooleanEvidenceError
 from gdsdiff.native import NativeCapabilities, discover_native_capabilities
+from gdsdiff.orthogonal_coverage import OrthogonalCoverageAttempt
 from gdsdiff.rect_coverage import RectCoverageUnsupported
 
 
@@ -198,6 +199,9 @@ def test_gpu_hole_correction_reuses_native_buffers_and_matches_independent_oracl
         lib.write_gds(path)
 
     monkeypatch.setattr(api_module, "_native_buffers_rectangle_coverage_eligible", lambda *args: False)
+    monkeypatch.setattr(api_module, "run_cuda_orthogonal_coverage", lambda *args, **kwargs: OrthogonalCoverageAttempt(
+        None, None, {"unresolved_reasons": {"group-vertex-budget": 1}},
+    ))
     sparse_oracle = api_module._run_aligned_sparse_exact_oracle
 
     def skip_early_sparse(old, new, *, reject_flagged_context=False):
@@ -494,7 +498,7 @@ def test_gpu_coverage_failure_after_record_delta_retains_gpu_evidence(tmp_path, 
 
     monkeypatch.setattr(api_module, "_native_buffers_rectangle_coverage_eligible", lambda *args: False)
     monkeypatch.setattr(api_module, "_run_aligned_sparse_exact_oracle", lambda *args, **kwargs: None)
-    monkeypatch.setattr(api_module, "exact_result_from_source_edges", fail_source_edges)
+    monkeypatch.setattr(api_module, "run_cuda_orthogonal_coverage", fail_source_edges)
     result = compare_gds_files(CompareConfig(old, new, backend="cuda", require_gpu=True))
 
     assert result.exit_code == 1

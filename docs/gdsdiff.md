@@ -47,6 +47,38 @@ CPU-only reference that reads the original files, not a reuse of native GPU
 inputs. Use the same top, layers, and allowed regions for both. Do not mix
 `--require-gpu` with `--exact` or `--evidence-engine gdstk-oracle`.
 
+Use the separate CUDA-only requirement when the comparison itself must stay on
+the device:
+
+```bash
+python -m gdsdiff.cuda_setup --exact-diff
+python -m gdsdiff before.gds after.gds --backend cuda --require-gpu-diff --output-dir cuda_exact
+```
+
+`--require-gpu-diff` accepts `--backend cuda` or `auto` (CUDA only). The Python
+equivalent is `CompareConfig(..., require_gpu_diff=True)`. It runs full-vertex
+inventory comparison, closed same-layer context proof, directional coverage and
+holes, and allowance clipping on CUDA. Host work reads and normalizes the GDS
+inputs and serializes the finished evidence. For sparse changes the device can
+prove the omitted source inventory matches exactly, retain closed same-layer
+context and compute orthogonal filled boundaries on the integer grid. A
+diagonal source edge does not disqualify the result by itself. The arrangement
+must still prove the retained crossings and output topology; if it declines,
+the device runs the unsplit GDSTK-compatible sweep. Failed geometry checks,
+device errors, or insufficient workspace exit 2 without CPU diff fallback or
+partial exact geometry. Regular `--require-gpu`, CPU, and Metal are unchanged.
+
+Add `--audit-cpu-oracle` to read the inputs independently after device cleanup
+and check unsplit GDSTK 1.0.1 directional coverage, allowance classification,
+and complete source vertex multisets. The audit records vertex agreement
+separately from filled coverage agreement. When orthogonal paths differ, it
+checks exact integer winding, not just area. A mismatch does not replace CUDA
+evidence; it returns exit 2. Do not combine the strict requirement with CPU-only
+evidence options,
+geometry caching, or CPU prefilter/guard options. Optional `--diff-gds` uses
+device fracture and fails closed if the geometry cannot be encoded at the
+diff GDS artifact's existing scale.
+
 The native GPU evidence path supports translation and unit-magnification
 single references rotated by multiples of 90 degrees with no reflection or
 absolute transform flags. Array references with nonidentity transforms and
@@ -68,8 +100,18 @@ record reduction after independently reading both full files with `gdstk`. It
 compares integer vertices and retains all common records whose bounds touch a
 changed polygon. The exact backend reports when this reduction was used.
 
-On CUDA, when the boundary engine detects nested loops that would require
-exact hole correction, it can stop the remaining assembly early. This also
+On the CUDA source-polygon path, `gpu-polygon-cuda-orthogonal-source-coverage`
+uses closed same-layer context and batches independent groups to compute
+directional boundaries, trace signed contours, and pack holes on the device.
+Both complete selected record multisets are checked against actual vertices
+before any match is canceled. Diagonal source edges are retained; the device
+path currently requires unambiguous orthogonal output contours on the DBU
+grid. It also attempts allowance clipping on CUDA for this coverage mode.
+The host still prepares groups, writes evidence, and can execute a fallback.
+This mode is not a general GPU-only guarantee, and `--require-gpu` is unchanged.
+
+When an input does not qualify and the existing boundary engine detects
+nested loops that require exact hole correction, it can stop assembly early. This
 works when sparse edits change polygon counts or vertex offsets: the engine
 verifies all omitted records, keeps touching same-layer context, and computes
 exact inventory from the retained records. `gdstk` computes coverage on CPU.

@@ -35,6 +35,22 @@
   evidence. Check `status`, exactness, `backend.gpu_work_performed`,
   `backend.gpu_requirement_met`, and `exact_fallback.failures`. If the GPU
   attempt fails, report it even when the exact CPU evidence is usable.
+- For a fully GPU-computed diff, pass `--backend cuda --require-gpu-diff`.
+  Check `backend.gpu_diff_complete`, exactness, and
+  `exact_fallback.cuda_resident`. This path cannot fall back to a CPU diff.
+  Its optional `--audit-cpu-oracle` uses independent input normalization and
+  the unsplit checked GDSTK 1.0.1 sweep after GPU cleanup. Check exact filled
+  coverage and allowance parity separately from vertex representation; source
+  inventory still requires complete vertex and multiplicity agreement. An
+  audit mismatch invalidates the strict result instead of substituting CPU
+  evidence. See [the MJ2J2 decision](../docs/gdsdiff_report.md#why-filled-coverage-is-separate-from-vertices)
+  before changing the qualification criteria or coverage encoding.
+- To verify that the CUDA source-polygon path resolved holes, check
+  `exact_fallback.cuda_orthogonal_coverage.used`, `hole_kernel_count`,
+  `hole_count`, and `unresolved_group_count`. A nonzero hole count there is
+  device topology work, not a CPU correction. Check the policy record
+  separately if the run uses bbox allowances. Do not infer a GPU-only diff
+  from `--require-gpu` or from the hole-stage evidence.
 - Check `exact_fallback.gdstk_boolean_diagnostics` when investigating a
   numerical warning. A verified recovery discarded the original output;
   it is not a failed comparison or evidence of malformed GDS. A failed

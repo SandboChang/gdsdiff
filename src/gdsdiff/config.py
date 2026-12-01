@@ -199,6 +199,7 @@ class CompareConfig:
     failure_policy: FailurePolicy | str = FailurePolicy.FAIL_ON_UNEXPECTED
     memory_budget_bytes: int | None = None
     geometry_cache_dir: Path | str | None = None
+    require_gpu_diff: bool = False
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "old_path", Path(self.old_path))
@@ -221,8 +222,14 @@ class CompareConfig:
         backend = Backend.coerce(self.backend)
         if self.require_gpu and backend == Backend.CPU:
             raise ValueError("require_gpu cannot be used with backend='cpu'")
+        if self.require_gpu_diff and backend not in {Backend.AUTO, Backend.CUDA}:
+            raise ValueError("require_gpu_diff needs backend='cuda' or 'auto'")
         object.__setattr__(self, "backend", backend)
         object.__setattr__(self, "evidence_engine", EvidenceEngine.coerce(self.evidence_engine))
+        if self.require_gpu_diff and self.evidence_engine == EvidenceEngine.GDSTK_ORACLE:
+            raise ValueError("require_gpu_diff cannot use evidence_engine='gdstk-oracle'")
+        if self.require_gpu_diff and self.geometry_cache_dir is not None:
+            raise ValueError("require_gpu_diff cannot use geometry_cache_dir")
         object.__setattr__(self, "failure_policy", FailurePolicy.coerce(self.failure_policy))
         if self.tile_size <= 0:
             raise ValueError("tile_size must be positive")
@@ -254,4 +261,6 @@ class CompareConfig:
         }
         if self.geometry_cache_dir is not None:
             data["geometry_cache_dir"] = str(self.geometry_cache_dir)
+        if self.require_gpu_diff:
+            data["require_gpu_diff"] = True
         return data

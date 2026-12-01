@@ -35,7 +35,31 @@ Check `exact_verification_complete` together with `status` and
 reason appear in `exact_fallback.failures`; `cpu_evidence_status` can record
 the independent CPU verdict when the requested GPU run failed.
 
+For `--require-gpu-diff`, check `backend.gpu_diff_complete` and
+`exact_verification_complete`. Both must be true. Mode `cuda-exact-resident`
+uses device inventory, context proof, directional coverage and policy without
+CPU fallback. `exact_fallback.cuda_resident` distinguishes unsplit sweep
+layers from closed-context groups, records real coverage and policy tasks,
+and counts linked holes. `coverage_batches` counts device launches that share
+sweep workspace. An individual unsplit task is never divided into stripes.
+A rejected compact context can retry the unsplit CUDA
+sweep; the recorded `sparse_decline` does not authorize accepting its partial
+output. Strict failures get exit 2 and no exact geometry artifact references.
+`exact_fallback.coverage_convention` names the method used: checked integer
+filled boundaries, the GDSTK-compatible sweep, or exact source equivalence.
+
 `exact_fallback.mode` tells you where coverage came from. In
+`gpu-polygon-cuda-orthogonal-source-coverage`, CUDA resolves both directional
+boundaries, signed contours, and holes. `exact_fallback.cuda_orthogonal_coverage`
+records whether the result was used, the exterior multiset proof backend,
+batch and group counts, contours, holes, and reasons for any rejected groups.
+`exact_fallback.cuda_orthogonal_policy.used` tells you whether CUDA allowance
+classification supplied the final mask results when allowances were requested.
+`exact_fallback.surplus_bbox_grouping` and `cuda_orthogonal_coverage.bbox_grouping`
+distinguish CUDA grouping tasks from host fallback. These are stage-specific
+claims, not a guarantee that everything ran on GPU.
+
+In
 `gpu-polygon-cuda-record-delta-sparse-gdstk`, CUDA compares source polygons
 and `gdstk` computes exact coverage. This is not a CPU-only fallback.
 `exact_fallback.sparse_coverage.coverage_scope` distinguishes the aligned
@@ -60,6 +84,30 @@ For the verified-context route, `cpu_oracle_audit.coverage_match` and
 `internal-mismatch` is an audit failure, even when verified CPU coverage is
 available. Unverified native inventory is withheld.
 
+## Why Filled Coverage Is Separate From Vertices
+
+Source inventory answers which normalized records changed. It keeps complete
+vertex sequences and multiplicities. Coverage answers where the layout became
+filled or empty. A Boolean engine can split a filled region into several paths
+or attach a hole by traversing a bridge in both directions without changing
+coverage. Those choices can change component counts, IDs and sidecar vertices;
+they do not change what is filled. The sidecar still stores every vertex of the
+chosen representation, including the bridge.
+
+We chose this distinction during MJ2J2 qualification. The archived A-to-B and
+B-to-C results each contained 2,943 components; the unreduced GDSTK 1.0.1
+sweep emitted 2,997 and 4,435, respectively. The full-layer sweep processes
+joins in a different order from bounded contexts. Exact integer coverage XOR
+in every window was zero, including the band around every hole. The checked
+CUDA context path preserves the archived representation. Matching the raw
+GDSTK vertex list instead would change the evidence without improving the diff.
+
+The strict CPU audit checks `coverage_match` by layer and direction and
+`policy_match` by layer, direction, and classification. Equal total area is
+not enough. `coverage_vertices_match` and `policy_vertices_match` retain the
+representation comparison, and `inventory_vertices_match` remains required.
+If vertices differ and an exact filled match can't be proved, the audit fails.
+
 ## Read Timings
 
 - `native_parse_s`: wall time to prepare both inputs. Per-input native stage
@@ -75,6 +123,17 @@ available. Unverified native inventory is withheld.
 - `layer_summary_s`, `policy_classification_s`, `polygon_inventory_delta_s`,
   and `markdown_format_s`: host work after extraction, including the full
   vertex sidecar in the Markdown timing.
+- `cuda_orthogonal_coverage_s` includes host packing, grouping, result
+  assembly, and the device run. `cuda_orthogonal_policy_s` covers the device
+  allowance attempt, separately from the host policy timing. The coverage
+  and policy records report arrangement, trace, and hole CUDA event times
+  and explicit stage kernel launches. These scoped kernel counts are not
+  included in `backend.cuda_kernel_count`; library sort launches are not
+  counted as explicit stage kernels.
+- For `cuda-exact-resident`, the `cuda_input_s`, `cuda_inventory_s`,
+  `cuda_context_s`, `cuda_coverage_s`, `cuda_policy_s`, `cuda_gds_s`, and
+  `cuda_download_s` values separate the resident stages. The transfer stage
+  downloads finished evidence, not intermediate polygon context.
 - `cpu_oracle_audit_s` is separate from GPU work; `cuda_release_s` or
   `metal_release_s` reports device cleanup. Measure CLI wall time externally
   to include startup, JSON report writing, and process teardown.

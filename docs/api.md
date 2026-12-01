@@ -39,6 +39,11 @@ print(result.status, result.exit_code, result.report.backend["gpu_work_performed
 ```
 
 `exact_diff_markdown_path` also writes the full-vertex JSONL sidecar.
+Use `require_gpu_diff=True` with `backend="cuda"` or `"auto"` to require the
+comparison itself to stay on CUDA after input normalization. Unlike
+`require_gpu=True`, it does not allow CPU geometry fallback; check
+`result.report.backend["gpu_diff_complete"]`.
+
 Use `backend="cpu", evidence_engine="gdstk-oracle"` without `require_gpu` for
 an independent CPU reference. Pass `audit_cpu_oracle=True` to
 `compare_gds_files` to request a separate read of both inputs after GPU
