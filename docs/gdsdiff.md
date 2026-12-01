@@ -139,6 +139,29 @@ with `incomplete-evidence` and does not write a geometry sidecar or diff GDS.
 `gdsdiff` is the active command name. The earlier GPU-comparator command name
 is no longer an active entry point.
 
+### CUDA Setup
+
+On WSL, use the Windows NVIDIA display driver with the WSL CUDA toolkit, not a
+Linux display driver. `gdsdiff` looks for `nvcc` in `PATH`, `CUDA_HOME`,
+`/usr/local/cuda`, and `/opt/cuda`.
+
+Use `gdsdiff.inspect_cuda_toolchain()` to check for the driver and compiler.
+Explicit CUDA requests can prepare the backend on demand. To build and verify
+it separately, use `gdsdiff.prepare_cuda()` or
+`python -m gdsdiff.cuda_setup --json`. Use `--exact-diff` for the strict engine.
+Installation, import, and passive diagnostics never build a backend.
+
+Builds default to `-arch=native`, which emits native SASS for visible GPUs
+without PTX. For cross-machine builds, set `GDSDIFF_CUDA_ARCHITECTURES` to
+comma-separated compute capabilities without decimal points (for example,
+`89,120`). Native artifacts are stored in a private, content-addressed cache
+keyed by source, compiler/toolkit identity, build flags, and native GPU identity.
+The strict engine ignores `NVCC_PREPEND_FLAGS` and `NVCC_APPEND_FLAGS` to keep
+its numerical settings fixed.
+
+The optional geometry cache uses JSON and non-executable NumPy arrays. Legacy
+pickle cache entries are ignored and rebuilt.
+
 ## Status Values
 
 Default `gdsdiff` statuses are neutral:

@@ -1,8 +1,9 @@
 # gdsdiff
 
 `gdsdiff` compares the geometry and hierarchy of two GDSII layouts and emits
-neutral, machine-readable evidence. The CLI selects an available CUDA or Metal
-backend automatically, with exact CPU `gdstk` as the reference and fallback.
+neutral, machine-readable evidence. The CLI automatically uses a prepared CUDA
+or Metal backend when available, with exact CPU `gdstk` as the reference and
+fallback.
 
 The package is usable on CPU-only machines. CUDA, Metal, CMake, and compiler
 toolchains are runtime capabilities, not mandatory Python dependencies.
@@ -12,20 +13,6 @@ toolchains are runtime capabilities, not mandatory Python dependencies.
 ```bash
 python -m pip install gdsdiff
 ```
-
-For local development from this checkout, use the `uv` version pinned in
-`pyproject.toml`. On WSL:
-
-```bash
-UV_PROJECT_ENVIRONMENT=.venv_wsl UV_LINK_MODE=copy uv sync --locked --no-dev
-UV_PROJECT_ENVIRONMENT=.venv_wsl_test UV_LINK_MODE=copy uv sync --locked --extra dev
-TMPDIR=/tmp .venv_wsl_test/bin/python -m pytest
-```
-
-On WSL, `.venv_wsl` is the clean runtime environment and `.venv_wsl_test` owns
-all test tooling. On native Linux, run `uv sync --locked --extra dev` and
-`.venv/bin/python -m pytest`. On macOS, set `UV_PROJECT_ENVIRONMENT=.venv_mac`
-for the sync and run tests with `.venv_mac/bin/python -m pytest`.
 
 ## Command line
 
@@ -49,21 +36,30 @@ python -m gdsdiff inspect layout.gds --top TOP --json
 Inspection counts stored records without expanding reference arrays. Use `--top`
 when the file has more than one top-level cell.
 
-To require CUDA or run an independent CPU reference:
+## GPU acceleration
+
+CUDA on Linux or WSL requires an NVIDIA GPU, a compatible driver, the CUDA
+toolkit (`nvcc`), and a host compiler. Metal on Apple Silicon requires the
+Xcode command-line tools. Installing or importing `gdsdiff` does not compile
+either backend.
+
+Prepare the CUDA backend once, then run an exact GPU diff:
 
 ```bash
-python -m gdsdiff before.gds after.gds --backend cuda --require-gpu --output-dir cuda_diff
-python -m gdsdiff before.gds after.gds --backend cuda --require-gpu-diff --output-dir cuda_exact
-python -m gdsdiff before.gds after.gds --backend cpu --evidence-engine gdstk-oracle --output-dir cpu_diff
+python -m gdsdiff.cuda_setup --exact-diff
+python -m gdsdiff before.gds after.gds \
+  --backend cuda --require-gpu-diff --output-dir cuda_diff
 ```
 
-`--require-gpu` checks that real GPU work occurred; it can still use CPU
-coverage or correction. `--require-gpu-diff` requires CUDA to prove the source
-inventory, coverage (including holes), and allowances without CPU fallback.
-Check `backend.gpu_diff_complete` for that route. Add `--audit-cpu-oracle` to
-reread both inputs independently after GPU cleanup. For that strict audit,
-`python -m pip install 'gdsdiff[cuda-audit]'` selects a qualified GDSTK release;
-the extra does not install CUDA or a toolchain.
+`--require-gpu-diff` computes coverage (including holes), source-polygon
+inventory, and allowance clipping on CUDA. Input preparation and report writing
+stay on the host. A completed GPU diff sets `backend.gpu_diff_complete` to `true`
+in `report.json`. If CUDA cannot complete the comparison, the command exits `2`
+instead of falling back to a CPU diff.
+
+Use `--backend cuda --require-gpu` when GPU work is required but CPU coverage or
+correction is acceptable. The [backend guide][backends] covers supported inputs
+and optional independent CPU verification.
 
 ## Python API
 
@@ -86,37 +82,31 @@ extraction = extract_gds_polygons("layout.gds", layers="1:0,2:0")
 print(extraction.buffer.polygon_count)
 ```
 
-See the [command guide](docs/gdsdiff.md), [Python API](docs/api.md),
-[report guide](docs/gdsdiff_report.md), and [agent instructions](agents/gdsdiff.md).
+See the [command guide][commands], [Python API][api], [report guide][reports],
+and [agent instructions][agents].
 
-## Optional acceleration
+## Development
 
-- CUDA requires an NVIDIA GPU, a compatible driver, and the CUDA toolkit with
-  `nvcc` available. On WSL, install the Windows NVIDIA display driver and the
-  WSL CUDA toolkit, never a Linux display driver. `nvcc` is discovered from
-  `PATH`, `CUDA_HOME`, `/usr/local/cuda`, or `/opt/cuda`.
-- On-demand builds default to NVIDIA's `-arch=native`: `nvcc` detects visible
-  GPUs and emits native SASS without PTX. For cross-machine builds, set
-  `GDSDIFF_CUDA_ARCHITECTURES` to comma-separated compute capabilities without
-  decimals (for example, `89,120`). Targets and standard `NVCC_*_FLAGS` are
-  included in the content-addressed cache key.
-- Metal requires Apple Silicon/macOS with the Xcode command-line tools.
-- When a requested accelerator fails, `gdsdiff` reports the failing stage and
-  attempts exact CPU comparison. With `--require-gpu` (Python: `require_gpu=True`),
-  it returns exit 2 if no GPU comparison ran, even if the labeled CPU evidence
-  is complete. A CPU audit after GPU comparison is not a CPU-only fallback.
+For local development from this checkout, use the `uv` version pinned in
+`pyproject.toml`. On WSL:
 
-Installation and import never compile GPU code. Inspect the CUDA toolchain with
-`gdsdiff.inspect_cuda_toolchain()`, then build and verify the optional backend
-with `gdsdiff.prepare_cuda()` or `python -m gdsdiff.cuda_setup --json`. Explicit
-`backend="cuda"` use retains lazy preparation. Passive diagnostics and
-`discover_native_capabilities()` report only already-prepared backends.
+```bash
+UV_PROJECT_ENVIRONMENT=.venv_wsl UV_LINK_MODE=copy uv sync --locked --no-dev
+UV_PROJECT_ENVIRONMENT=.venv_wsl_test UV_LINK_MODE=copy uv sync --locked --extra dev
+TMPDIR=/tmp .venv_wsl_test/bin/python -m pytest
+```
 
-Native artifacts are stored in a private, content-addressed user cache keyed by
-source, compiler/toolkit identity, build flags, and native GPU identity. The
-optional geometry cache uses JSON plus non-executable NumPy arrays; legacy
-pickle cache entries are ignored and rebuilt.
+On WSL, `.venv_wsl` is the clean runtime environment and `.venv_wsl_test` owns
+all test tooling. On native Linux, run `uv sync --locked --extra dev` and
+`.venv/bin/python -m pytest`. On macOS, set `UV_PROJECT_ENVIRONMENT=.venv_mac`
+for the sync and run tests with `.venv_mac/bin/python -m pytest`.
 
 ## License
 
 GPL-3.0-only. See `LICENSE`.
+
+[commands]: https://github.com/SandboChang/gdsdiff/blob/main/docs/gdsdiff.md
+[backends]: https://github.com/SandboChang/gdsdiff/blob/main/docs/gdsdiff.md#backend-selection
+[api]: https://github.com/SandboChang/gdsdiff/blob/main/docs/api.md
+[reports]: https://github.com/SandboChang/gdsdiff/blob/main/docs/gdsdiff_report.md
+[agents]: https://github.com/SandboChang/gdsdiff/blob/main/agents/gdsdiff.md
