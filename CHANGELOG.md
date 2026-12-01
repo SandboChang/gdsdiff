@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.2.0
 
 - Add `--require-gpu-diff` and `CompareConfig(require_gpu_diff=True)` to
   require CUDA for source inventory, directional coverage including holes,
@@ -9,9 +9,7 @@
 - In strict CUDA mode, the independent CPU audit checks exact filled coverage
   and allowance classification even when path splits or hole bridges differ.
   Source inventory still requires full vertex and multiplicity agreement.
-
-## 0.2.0
-
+  The audit supports GDSTK 1.0.1 and 1.0.2; `gdsdiff[cuda-audit]` selects 1.0.2.
 - Speed up CUDA comparisons with parallel input preparation and verified
   sparse hole correction, even when polygon counts change. An independent
   CPU audit can check full coverage vertices and source inventory.

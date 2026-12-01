@@ -52,6 +52,9 @@ native-dev = [
   "cmake>=3.24",
   "pybind11>=2.12",
 ]
+cuda-audit = [
+  "gdstk==1.0.2",
+]
 
 [project.scripts]
 gdsdiff = "gdsdiff.cli:main"

@@ -54,10 +54,20 @@ jobs:
       - name: Smoke-test installed wheel
         shell: bash
         run: |
-          uv venv --python 3.14 /tmp/gdsdiff-wheel-smoke
-          uv pip install --python /tmp/gdsdiff-wheel-smoke/bin/python dist/*.whl jsonschema
-          cd /tmp
-          /tmp/gdsdiff-wheel-smoke/bin/python "$GITHUB_WORKSPACE/scripts/installed_smoke.py"
+          wheels=("$GITHUB_WORKSPACE"/dist/*.whl)
+          for mode in base audit; do
+            target="${wheels[0]}"
+            args=()
+            if [[ "$mode" == audit ]]; then
+              target+="[cuda-audit]"
+              args+=(--cpu-audit)
+            fi
+            env_dir="$RUNNER_TEMP/gdsdiff-wheel-$mode"
+            uv venv --python 3.14 "$env_dir"
+            uv pip install --python "$env_dir/bin/python" --index-url https://pypi.org/simple "$target" jsonschema
+            cd "$RUNNER_TEMP"
+            "$env_dir/bin/python" "$GITHUB_WORKSPACE/scripts/installed_smoke.py" "${args[@]}"
+          done
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
           name: gdsdiff-distributions

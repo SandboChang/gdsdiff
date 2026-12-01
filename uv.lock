@@ -303,6 +303,9 @@ dependencies = [
 ]
 
 [package.optional-dependencies]
+cuda-audit = [
+    { name = "gdstk" },
+]
 dev = [
     { name = "build" },
     { name = "jsonschema" },
@@ -333,6 +336,7 @@ requires-dist = [
     { name = "build", marker = "extra == 'dev'", specifier = ">=1.2" },
     { name = "cmake", marker = "extra == 'native-dev'", specifier = ">=3.24" },
     { name = "gdstk", specifier = ">=1.0.0" },
+    { name = "gdstk", marker = "extra == 'cuda-audit'", specifier = "==1.0.2" },
     { name = "jsonschema", marker = "extra == 'dev'", specifier = ">=4.23" },
     { name = "jsonschema", marker = "extra == 'test'", specifier = ">=4.23" },
     { name = "numpy", specifier = ">=1.26" },
@@ -343,7 +347,7 @@ requires-dist = [
     { name = "tomli", marker = "python_full_version < '3.11' and extra == 'test'" },
     { name = "twine", marker = "extra == 'dev'", specifier = ">=5" },
 ]
-provides-extras = ["test", "dev", "native-dev"]
+provides-extras = ["test", "dev", "native-dev", "cuda-audit"]
 
 [package.metadata.requires-dev]
 dev = [
@@ -355,7 +359,7 @@ dev = [
 
 [[package]]
 name = "gdstk"
-version = "1.0.1"
+version = "1.0.2"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "numpy", version = "2.2.6", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.11'" },
@@ -363,37 +367,37 @@ dependencies = [
     { name = "numpy", version = "2.5.1", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.12'" },
     { name = "typing-extensions", marker = "python_full_version < '3.11'" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/6f/ae/7d4b8cd6367921c1ee12b580565fd7b2a789c0e2b4357966b8ab37ce63a1/gdstk-1.0.1.tar.gz", hash = "sha256:8c760089605ce5adac6b9aec761bae40f626d44805ccdc4da1d9a9f53f330fb9", size = 322003, upload-time = "2026-07-16T13:37:17.733Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/15/ff/2d378eacd7903db5f90dfaee06c9b737184db01b4c3de93e90d96fdecadb/gdstk-1.0.2.tar.gz", hash = "sha256:50a0c534772a2054e3af88d535d36f1a87756a6eaaf8d8c53f5916f66c5d30b1", size = 326112, upload-time = "2026-10-19T10:41:21.53Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/13/90/60da1c0fc15b02d597156fbe4d044b9ffe1b021abb5aff9f2ebf74c2a78a/gdstk-1.0.1-cp310-cp310-macosx_10_9_universal2.whl", hash = "sha256:520c082fbc2a08e95460b1c857ee3974ef7fd4821c62dbde109a090c548c6e72", size = 949514, upload-time = "2026-07-16T13:36:36.152Z" },
-    { url = "https://files.pythonhosted.org/packages/39/fa/beca00f29310939c44284913fe4a41c83c26c02f0183358fc77f4ded6fa8/gdstk-1.0.1-cp310-cp310-macosx_10_9_x86_64.whl", hash = "sha256:f1a75af4797ca50bbdcab77bd8daa5468e1a449dfbd5dc376619b25778538a3b", size = 491117, upload-time = "2026-07-16T13:36:37.531Z" },
-    { url = "https://files.pythonhosted.org/packages/98/06/ee7968aee5c323b4dfae46edabf979d8e99d667caea887e3d09265b10431/gdstk-1.0.1-cp310-cp310-manylinux_2_24_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:f3351150fb69cecac3552da29bdec4d95eba4d88d3be86a9b923920b13af9b4b", size = 540922, upload-time = "2026-07-16T13:36:38.643Z" },
-    { url = "https://files.pythonhosted.org/packages/d5/30/572678c5f11a30887fb4ad357e131d524b1539c08e228630b0d565c66255/gdstk-1.0.1-cp310-cp310-musllinux_1_2_x86_64.whl", hash = "sha256:5e75f827d0b26d3f5dea1c6fee69294fec336c9f37de08a1bf09952335fd842b", size = 1578770, upload-time = "2026-07-16T13:36:39.724Z" },
-    { url = "https://files.pythonhosted.org/packages/bc/7f/10c935962402feaa2b3c17a15fe6b0c7e205c7021ddeb710a1c07379a2d3/gdstk-1.0.1-cp310-cp310-win_amd64.whl", hash = "sha256:22a197deba48a3f29d7ed6122b50a9c7b17c66bb5efac4120cf609549e5c6325", size = 484169, upload-time = "2026-07-16T13:36:40.962Z" },
-    { url = "https://files.pythonhosted.org/packages/25/fc/5a9cb8c1ac8918b88a0d69d47f1be72650456816fad94df488f4f6b1193f/gdstk-1.0.1-cp311-cp311-macosx_10_9_universal2.whl", hash = "sha256:4ebafcc3ff739cbb36412390d020635ef2c2632042a440d9a5a330f6a31e36b8", size = 949519, upload-time = "2026-07-16T13:36:42.059Z" },
-    { url = "https://files.pythonhosted.org/packages/84/bb/5ecd7794a977e5497ea4e98eb95e7feb5f2c0f7b10780705a0869efa5c25/gdstk-1.0.1-cp311-cp311-macosx_10_9_x86_64.whl", hash = "sha256:68b92fd38c9cd24c18017969bfc7f0ba895cb2d80aa70655c01daa0838a32956", size = 491118, upload-time = "2026-07-16T13:36:43.312Z" },
-    { url = "https://files.pythonhosted.org/packages/cb/16/8a037d9a228b2d400134c0fce68af1891afaf766e7b3cade3640027500ad/gdstk-1.0.1-cp311-cp311-manylinux_2_24_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:ddda1842f4766ba56bbe63771589a5e4db5134605eb32f33145ab718f8169f09", size = 540944, upload-time = "2026-07-16T13:36:44.469Z" },
-    { url = "https://files.pythonhosted.org/packages/38/40/eefa9458370296ecf7bf7b59e655dceb48b03707a1ac9d19b0560c055b8e/gdstk-1.0.1-cp311-cp311-musllinux_1_2_x86_64.whl", hash = "sha256:e62481adae8f4998fedf13576840f5530151d04fd6ef7f5843c6f29c4c33805d", size = 1578758, upload-time = "2026-07-16T13:36:45.915Z" },
-    { url = "https://files.pythonhosted.org/packages/0c/94/5780cb08d61c45132ef3725d6eb3cf0f4d2d1c357ce04e9950add214a561/gdstk-1.0.1-cp311-cp311-win_amd64.whl", hash = "sha256:06356aa1813493bbc3624be5dc50c43a09da677bccb6c70652cdbde597730ae0", size = 484226, upload-time = "2026-07-16T13:36:47.047Z" },
-    { url = "https://files.pythonhosted.org/packages/2f/2e/98548bc9c5227ef31f9b0f15d619f4429b5b9a9f7109c3b7fe0004b3b09a/gdstk-1.0.1-cp312-cp312-macosx_10_13_universal2.whl", hash = "sha256:3d60d535a378099a2a37100c069ebccc916065dccb12901e8a6d9250dcabe49f", size = 950040, upload-time = "2026-07-16T13:36:48.103Z" },
-    { url = "https://files.pythonhosted.org/packages/41/a4/c8ed59f0ed640204096d8b5f99bf2a5dd994ccfdf05b703468a370ee007f/gdstk-1.0.1-cp312-cp312-macosx_10_13_x86_64.whl", hash = "sha256:ebf00d004e81b1f9d3eb7bea0b78547ff5ce344830834d4cee60a634d9ea2eda", size = 490360, upload-time = "2026-07-16T13:36:49.35Z" },
-    { url = "https://files.pythonhosted.org/packages/36/7e/875ac38d92690da075985dca2295ac39ccce9008ca115d943ba0bbb9df20/gdstk-1.0.1-cp312-cp312-manylinux_2_24_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:e21f2c414c06e6c510985185031279ad117507e3c5781a6fe9593f6ebce33b1b", size = 541829, upload-time = "2026-07-16T13:36:50.706Z" },
-    { url = "https://files.pythonhosted.org/packages/f3/6e/1984a6641c8a766dfedc61907af04f7ef063af1d79fe23776937ee0be144/gdstk-1.0.1-cp312-cp312-musllinux_1_2_x86_64.whl", hash = "sha256:6ea9d08d02ba268d4b9d3e0a08370a54c7b553d0dfeef7aeb44c0f59b911be0b", size = 1579574, upload-time = "2026-07-16T13:36:51.876Z" },
-    { url = "https://files.pythonhosted.org/packages/6a/f3/096a551fff891c7a7b610578a51b7f9273cc09010699768eda0e93128a90/gdstk-1.0.1-cp312-cp312-win_amd64.whl", hash = "sha256:fd507a88723d7b0abf0a51b6f57fff2063f882dbcd406d62cd704b258bdc5c9d", size = 484478, upload-time = "2026-07-16T13:36:53.132Z" },
-    { url = "https://files.pythonhosted.org/packages/c0/c6/ed385741be2b95da2d715a132a43ab03618718f5ac75a99360c0896c29fb/gdstk-1.0.1-cp313-cp313-macosx_10_13_universal2.whl", hash = "sha256:401ec2b958a00bf79dfaf3c5e98b2b40b1f8018905720446bf2dbba7dbddbc72", size = 950005, upload-time = "2026-07-16T13:36:54.25Z" },
-    { url = "https://files.pythonhosted.org/packages/f3/f6/6e33396c48151bd44b2e59c37b3d80358c52da5630df492b57be2a84cda5/gdstk-1.0.1-cp313-cp313-macosx_10_13_x86_64.whl", hash = "sha256:4239af055e71ee2583157d75a36b94b7ec74dde9121c5a33775a02ea9e7254fb", size = 490343, upload-time = "2026-07-16T13:36:55.431Z" },
-    { url = "https://files.pythonhosted.org/packages/3f/60/9e89cde8345e860ec3701f500551d5b85537f932234939a9dc57b31bb6b3/gdstk-1.0.1-cp313-cp313-manylinux_2_24_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:90653e965cc8c5250333e381fe1ccc3f00e14660ca0a2383eb06900683d2b14b", size = 541816, upload-time = "2026-07-16T13:36:56.627Z" },
-    { url = "https://files.pythonhosted.org/packages/da/63/6581559712a41462de2c6dc338d38bab6fed7ba7f0ded88b9ba43ebb998d/gdstk-1.0.1-cp313-cp313-musllinux_1_2_x86_64.whl", hash = "sha256:0b5f47287d071e652e61e3fdde920030e6f1288635409c9254bbf50159c3e81f", size = 1579586, upload-time = "2026-07-16T13:36:57.91Z" },
-    { url = "https://files.pythonhosted.org/packages/46/d2/47e1e166a60d7c56c6a358c5a7ac4fff1a7fc82a7f8de87e5645976df40b/gdstk-1.0.1-cp313-cp313-win_amd64.whl", hash = "sha256:65fed70a03922f674e34d0592bbffaa089b4007748c30be4e313c892ac446616", size = 484561, upload-time = "2026-07-16T13:36:59.719Z" },
-    { url = "https://files.pythonhosted.org/packages/79/e0/d0ddcd8b86cef9bb3a667a07ab8a2b7c681caf5457130e9e7f1bc9ca4554/gdstk-1.0.1-cp314-cp314-macosx_10_15_universal2.whl", hash = "sha256:b61ecc21b407c805f6947c68a8f119610028b17c7a30a0cd5ce838f4de46bacc", size = 950327, upload-time = "2026-07-16T13:37:00.869Z" },
-    { url = "https://files.pythonhosted.org/packages/0e/4c/c79578cbf998870041df161d08d874fc9e94dd10428a90df4bc0d8ac643b/gdstk-1.0.1-cp314-cp314-macosx_10_15_x86_64.whl", hash = "sha256:bda11d94127a5f16aed86a6811e5272a0e5b390a5f35431b345821da63d63609", size = 490444, upload-time = "2026-07-16T13:37:02.207Z" },
-    { url = "https://files.pythonhosted.org/packages/ff/ec/21e59b09231e5c3ae536dc692b432af006f9a8d4163fbf35143ac9822a33/gdstk-1.0.1-cp314-cp314-manylinux_2_24_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:70df4801c24179335edc0e27eddcbdc814aea9a63e414ee47de3f778c22b5784", size = 542026, upload-time = "2026-07-16T13:37:03.338Z" },
-    { url = "https://files.pythonhosted.org/packages/11/ff/207d5726e750115952f7efe064dc490f59556e3f5120177b60d7a320254d/gdstk-1.0.1-cp314-cp314-musllinux_1_2_x86_64.whl", hash = "sha256:a18d47fdba40bdaddaf54a44f330096ee33aea69e1df9c44808736dc65ebe18e", size = 1579718, upload-time = "2026-07-16T13:37:04.5Z" },
-    { url = "https://files.pythonhosted.org/packages/c2/df/a766db956bcc0045302ec9321fb2c4f97429b6d5cf7e3ff1486c0949558f/gdstk-1.0.1-cp314-cp314-win_amd64.whl", hash = "sha256:648deda9ecaae93531446067eb9d22581ef0620e027b96707fb8c69feedbdc87", size = 498609, upload-time = "2026-07-16T13:37:05.741Z" },
-    { url = "https://files.pythonhosted.org/packages/a7/86/18841826c5d33d4847decb40820a7005a79a73adce00426194d5211cbb65/gdstk-1.0.1-cp314-cp314t-macosx_10_15_universal2.whl", hash = "sha256:898da9888cdac03d1893830a532422b90665f6382fef06e54466cc1ffb952195", size = 957217, upload-time = "2026-07-16T13:37:07.093Z" },
-    { url = "https://files.pythonhosted.org/packages/c9/37/086973383ac60abdebf70304862091f9dcc88cbd6e7a92a6fcd2b1dda2e5/gdstk-1.0.1-cp314-cp314t-macosx_10_15_x86_64.whl", hash = "sha256:3d936a0e398dd7ee32ef063dfc22f1fef69899191f7038182adeb3e81d5b26c2", size = 494822, upload-time = "2026-07-16T13:37:08.307Z" },
-    { url = "https://files.pythonhosted.org/packages/54/fc/051cb1e376444bdb273503ec34ff8307c6af0abdeb4946eaa943a5b0d371/gdstk-1.0.1-cp314-cp314t-manylinux_2_24_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:197fd498c66e640937f0bf3508ace26f3eaee95617ed38f5c596bd55ee02c277", size = 546086, upload-time = "2026-07-16T13:37:09.673Z" },
-    { url = "https://files.pythonhosted.org/packages/8e/cd/cb19c59c22d3c54131b687e9a850e6eb41cb8f0525f188affc543447891c/gdstk-1.0.1-cp314-cp314t-musllinux_1_2_x86_64.whl", hash = "sha256:affde4673fc11c486629a152fd8cdc1ee83ab779d41d52239ffd5e003f7c2ff5", size = 1584472, upload-time = "2026-07-16T13:37:10.77Z" },
+    { url = "https://files.pythonhosted.org/packages/49/a9/eaea9010698d57d1407bda7a31c560259c9bbb634ab192e50f72da63fcde/gdstk-1.0.2-cp310-cp310-macosx_10_9_universal2.whl", hash = "sha256:6a1585322d5146d53e23fcb983eed98409d30e4562e39b76d7355f91e00e6916", size = 949909, upload-time = "2026-10-19T10:40:37.563Z" },
+    { url = "https://files.pythonhosted.org/packages/7e/0c/5126697943be57f9de8615063ec805a5e1d9735040b4f20868e267c144a4/gdstk-1.0.2-cp310-cp310-macosx_10_9_x86_64.whl", hash = "sha256:3c56c38c37d5f8ad20e16af7c9421c8be9a9197842c5f8a358904530a8c3bcaa", size = 491389, upload-time = "2026-10-19T10:40:39.074Z" },
+    { url = "https://files.pythonhosted.org/packages/53/68/dd5771350a408a38397e0b9e80777aa4d56cb8fa7b1d10b2e98acc04df66/gdstk-1.0.2-cp310-cp310-manylinux_2_24_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:4a4d679d8246afba2cb468f8bc828a633228cb69f343906726492cef1345bc8d", size = 542243, upload-time = "2026-10-19T10:40:40.32Z" },
+    { url = "https://files.pythonhosted.org/packages/30/cf/332f16f9422b015d16732c5ee039672b1416410bc611a180284efe87eedc/gdstk-1.0.2-cp310-cp310-musllinux_1_2_x86_64.whl", hash = "sha256:c45aa061212bc1d08aa98b8eecde79b211b0a5554063a05c8c008dae899b9745", size = 1579775, upload-time = "2026-10-19T10:40:41.604Z" },
+    { url = "https://files.pythonhosted.org/packages/3a/d4/2440dd40cdc3145c0de61918113dc3ee813b0be1f74487a13b7996ef9022/gdstk-1.0.2-cp310-cp310-win_amd64.whl", hash = "sha256:d9e11dba17b24d92bb0c6dfffa0d1453541bdd6a4190a0c685f27dfa6909db5c", size = 484722, upload-time = "2026-10-19T10:40:42.827Z" },
+    { url = "https://files.pythonhosted.org/packages/38/36/684668d2825bd8fe88ecd5357156116cf37439274363cbeeb0d366d3c5c3/gdstk-1.0.2-cp311-cp311-macosx_10_9_universal2.whl", hash = "sha256:7d9881eb02ec4e7ccf30dfe11edcd064f14c2bea652ba37e7efe43108166d205", size = 949920, upload-time = "2026-10-19T10:40:43.989Z" },
+    { url = "https://files.pythonhosted.org/packages/85/9c/1d700aba0eb959a4beae0404b667ca56c9a7d7948551e0d0fcc06d7cbad0/gdstk-1.0.2-cp311-cp311-macosx_10_9_x86_64.whl", hash = "sha256:87340c2f14e30ce648023dc2ba74c3589f02dcf64ba694b38b83e9725367ecff", size = 491385, upload-time = "2026-10-19T10:40:45.296Z" },
+    { url = "https://files.pythonhosted.org/packages/2e/70/4605f24889ba3a043ae9ab912f669cce0684eee2c73070ceb68ddc5caa54/gdstk-1.0.2-cp311-cp311-manylinux_2_24_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:4601b12b42305e9f45644634a3cb7fea2a38340396870039e6ae838dc1710ec9", size = 542273, upload-time = "2026-10-19T10:40:46.774Z" },
+    { url = "https://files.pythonhosted.org/packages/8e/96/f94500a24deac1fffe76ee43046e3b5cfcad98763b947050c0251903dffa/gdstk-1.0.2-cp311-cp311-musllinux_1_2_x86_64.whl", hash = "sha256:46ec742a6f79c93ddf3206b4ff646975e676cc26822fd1aa10393f01c7c79a76", size = 1579769, upload-time = "2026-10-19T10:40:48.323Z" },
+    { url = "https://files.pythonhosted.org/packages/c1/b2/a6e7e445e8eb13aa03c0e17c96d68da961871c94b3365973ef8fb3b6c9fd/gdstk-1.0.2-cp311-cp311-win_amd64.whl", hash = "sha256:51c72840b0182ed64e370cc3da58617df08ba63dbe44944faad9dd40821a1a9f", size = 484705, upload-time = "2026-10-19T10:40:49.541Z" },
+    { url = "https://files.pythonhosted.org/packages/d4/c8/a05dc5a38a2df9254dda06629c9bdfcda8b67b6d67c0c991db12df97e7e1/gdstk-1.0.2-cp312-cp312-macosx_10_13_universal2.whl", hash = "sha256:c4089b301564a5bf8125fe03a3512d31467428887459042e7899d3fc8367acf4", size = 950501, upload-time = "2026-10-19T10:40:50.707Z" },
+    { url = "https://files.pythonhosted.org/packages/d8/e4/62ea3d1d21b255821ad988f7ca25971447bb3f688e07c0db34f5d2bf2f7c/gdstk-1.0.2-cp312-cp312-macosx_10_13_x86_64.whl", hash = "sha256:13ed117f7816d09c7385ca0f2b1be3f5a3e85ebd1602c260b59fb35a6c92532d", size = 490724, upload-time = "2026-10-19T10:40:51.862Z" },
+    { url = "https://files.pythonhosted.org/packages/bf/c4/cfca4eeb4ee2feba7c2fe777df7952ebe642217c5a2ae413a7a2d7eae587/gdstk-1.0.2-cp312-cp312-manylinux_2_24_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:4bd1275852269ebfbb38c85f6b189a2323ffa7abf9a4bf9975e3f46d4710b01c", size = 543075, upload-time = "2026-10-19T10:40:53.48Z" },
+    { url = "https://files.pythonhosted.org/packages/37/52/d907860fb64a7d820d3ad0d07f7f80aae778a7c56ea3af40cb6cb86e4c17/gdstk-1.0.2-cp312-cp312-musllinux_1_2_x86_64.whl", hash = "sha256:e111c5a3e7604d7bdc2396b8d3b7a0f7d25f975035228a950ff25897cb477644", size = 1581054, upload-time = "2026-10-19T10:40:54.913Z" },
+    { url = "https://files.pythonhosted.org/packages/cc/1c/6f216ed37e76f5f5811e9ad0f5678f18bd1c0a32a515e7a19b1bb44ca95a/gdstk-1.0.2-cp312-cp312-win_amd64.whl", hash = "sha256:1b3bf71539f31978bad20bd3cc322484849975c85e75b09236287f5bd3f0c1d2", size = 484971, upload-time = "2026-10-19T10:40:56.26Z" },
+    { url = "https://files.pythonhosted.org/packages/15/8e/40b769ec815c811d518deb69792b45701eb2c380c748f781f4284988cc08/gdstk-1.0.2-cp313-cp313-macosx_10_13_universal2.whl", hash = "sha256:12a8072d673458cc9ceff8339db29da8ea6ac67f6ae460f3bba41fa6946aac7f", size = 950464, upload-time = "2026-10-19T10:40:57.439Z" },
+    { url = "https://files.pythonhosted.org/packages/d8/3b/e75a385f7aa49bb7b0477087db00367cc402897e03a04724e43bc43dc572/gdstk-1.0.2-cp313-cp313-macosx_10_13_x86_64.whl", hash = "sha256:cfc42f3c9188977097b6a8c685294f40cb2ce283fbc4f05eabd2e23a54f6d646", size = 490714, upload-time = "2026-10-19T10:40:58.559Z" },
+    { url = "https://files.pythonhosted.org/packages/0c/de/7adf0d12c9eec136bfc2670385c76328c48b7d096928a7bb8267a05fb2f7/gdstk-1.0.2-cp313-cp313-manylinux_2_24_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:0429cc3eab8931415a040eec19875f3636453263603885ba881587c77837b41b", size = 543066, upload-time = "2026-10-19T10:40:59.6Z" },
+    { url = "https://files.pythonhosted.org/packages/1e/69/eebc13374f2370407d433f385280b3e25095f0251d36a5641e705bbd0d92/gdstk-1.0.2-cp313-cp313-musllinux_1_2_x86_64.whl", hash = "sha256:698b29c786c18b5ac5ccecc0dc1beb46184158f8011707d9b28757b0d1b731c0", size = 1581039, upload-time = "2026-10-19T10:41:01.229Z" },
+    { url = "https://files.pythonhosted.org/packages/51/8d/2fa2496391c76314a179e47ba734d1d260b618b33c635febf83495bc0c65/gdstk-1.0.2-cp313-cp313-win_amd64.whl", hash = "sha256:a252e4136d314ec6378286e69da6675542e0bc8943a3484fa16615fb8eca0140", size = 485035, upload-time = "2026-10-19T10:41:02.357Z" },
+    { url = "https://files.pythonhosted.org/packages/84/d3/36724089491604d46598d1ba552e85427be66a6fb64f7fad391cfeef74ed/gdstk-1.0.2-cp314-cp314-macosx_10_15_universal2.whl", hash = "sha256:abcd1fdd851bb3c33780677666ff6b140b70b42442eb7d5571102cbbfbbe3bf1", size = 950727, upload-time = "2026-10-19T10:41:03.529Z" },
+    { url = "https://files.pythonhosted.org/packages/a2/56/f3b1813699c6a4f1cd55b3e16d979fe0b8871a9b5a4de24c3bfc28c86b53/gdstk-1.0.2-cp314-cp314-macosx_10_15_x86_64.whl", hash = "sha256:f1d239e94145ab28fe8b55f25267ce01ea6ccc2feda40a6073ff0a846b0c78d7", size = 490734, upload-time = "2026-10-19T10:41:04.671Z" },
+    { url = "https://files.pythonhosted.org/packages/d2/94/0f5a68550e1f13dcecacabba980d63cbe1f1ec8dc86530bbf9b7f737e6de/gdstk-1.0.2-cp314-cp314-manylinux_2_24_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:ca591874ea4c96ed6f3108ed7335743655f9ddea376268493ff61a1d8172e946", size = 543225, upload-time = "2026-10-19T10:41:05.954Z" },
+    { url = "https://files.pythonhosted.org/packages/45/e0/5b88ba53a72f3b683a11af6497437f2b50fb8447037c9337d0838bba938b/gdstk-1.0.2-cp314-cp314-musllinux_1_2_x86_64.whl", hash = "sha256:accf2168cef6d6afcd25a8a7302e6eaa0d078e77755a40018799f2110484195b", size = 1581091, upload-time = "2026-10-19T10:41:07.269Z" },
+    { url = "https://files.pythonhosted.org/packages/6e/68/0e6b03d60143b34ee467fe81811129ea02fc5127aee50de08950add05f19/gdstk-1.0.2-cp314-cp314-win_amd64.whl", hash = "sha256:4069a46f04f14de1f844f9c5add072713784f17e759638b0754967028bbda973", size = 499394, upload-time = "2026-10-19T10:41:08.457Z" },
+    { url = "https://files.pythonhosted.org/packages/73/84/d051c5f8148815fc838cefa56b83a052a8b42d7831a078cfcc605236bfee/gdstk-1.0.2-cp314-cp314t-macosx_10_15_universal2.whl", hash = "sha256:fa17d8763c583976f5efab068a917c64151b2b5baabd9de1a58089c5020ee9a8", size = 957717, upload-time = "2026-10-19T10:41:09.529Z" },
+    { url = "https://files.pythonhosted.org/packages/d7/da/4d99386e15bcb1d82b93430ce45ed1a8bf25d862660da947ffc837d294ed/gdstk-1.0.2-cp314-cp314t-macosx_10_15_x86_64.whl", hash = "sha256:3276a83b6353cfa555cfc95e2eb7c8fe685b6f54815302cc958c700b2a52e823", size = 495100, upload-time = "2026-10-19T10:41:10.721Z" },
+    { url = "https://files.pythonhosted.org/packages/e1/00/cff9293ded325f5fd921c9ce962132b129b36d067764f1a3f45b42245380/gdstk-1.0.2-cp314-cp314t-manylinux_2_24_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:c63a04c69c871817a68e5dee12ae988d9602d181590d94fff2f44d0de5777007", size = 547543, upload-time = "2026-10-19T10:41:12.169Z" },
+    { url = "https://files.pythonhosted.org/packages/35/e7/30bf67c805f89f20593d1e3d269764dbcfd634ce656590817e454cdc6d61/gdstk-1.0.2-cp314-cp314t-musllinux_1_2_x86_64.whl", hash = "sha256:0e731e4d07e8f6aaccb11c9861429fdaee70d4f250eef7a67f610d6797daa326", size = 1586036, upload-time = "2026-10-19T10:41:13.549Z" },
 ]
 
 [[package]]

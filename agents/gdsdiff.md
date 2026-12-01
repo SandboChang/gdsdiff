@@ -39,7 +39,8 @@
   Check `backend.gpu_diff_complete`, exactness, and
   `exact_fallback.cuda_resident`. This path cannot fall back to a CPU diff.
   Its optional `--audit-cpu-oracle` uses independent input normalization and
-  the unsplit checked GDSTK 1.0.1 sweep after GPU cleanup. Check exact filled
+  the unsplit checked GDSTK sweep after GPU cleanup. The audited versions are
+  1.0.1 and 1.0.2; the `cuda-audit` install extra selects 1.0.2. Check exact filled
   coverage and allowance parity separately from vertex representation; source
   inventory still requires complete vertex and multiplicity agreement. An
   audit mismatch invalidates the strict result instead of substituting CPU

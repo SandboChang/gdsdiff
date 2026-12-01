@@ -42,7 +42,9 @@ print(result.status, result.exit_code, result.report.backend["gpu_work_performed
 Use `require_gpu_diff=True` with `backend="cuda"` or `"auto"` to require the
 comparison itself to stay on CUDA after input normalization. Unlike
 `require_gpu=True`, it does not allow CPU geometry fallback; check
-`result.report.backend["gpu_diff_complete"]`.
+`result.report.backend["gpu_diff_complete"]`. For the independent CPU audit
+of this strict CUDA path, install `gdsdiff[cuda-audit]` or use an already
+qualified GDSTK version (1.0.1 or 1.0.2).
 
 Use `backend="cpu", evidence_engine="gdstk-oracle"` without `require_gpu` for
 an independent CPU reference. Pass `audit_cpu_oracle=True` to

@@ -61,7 +61,9 @@ python -m gdsdiff before.gds after.gds --backend cpu --evidence-engine gdstk-ora
 coverage or correction. `--require-gpu-diff` requires CUDA to prove the source
 inventory, coverage (including holes), and allowances without CPU fallback.
 Check `backend.gpu_diff_complete` for that route. Add `--audit-cpu-oracle` to
-reread both inputs independently after GPU cleanup.
+reread both inputs independently after GPU cleanup. For that strict audit,
+`python -m pip install 'gdsdiff[cuda-audit]'` selects a qualified GDSTK release;
+the extra does not install CUDA or a toolchain.
 
 ## Python API
 

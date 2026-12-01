@@ -69,12 +69,16 @@ device errors, or insufficient workspace exit 2 without CPU diff fallback or
 partial exact geometry. Regular `--require-gpu`, CPU, and Metal are unchanged.
 
 Add `--audit-cpu-oracle` to read the inputs independently after device cleanup
-and check unsplit GDSTK 1.0.1 directional coverage, allowance classification,
-and complete source vertex multisets. The audit records vertex agreement
-separately from filled coverage agreement. When orthogonal paths differ, it
-checks exact integer winding, not just area. A mismatch does not replace CUDA
-evidence; it returns exit 2. Do not combine the strict requirement with CPU-only
-evidence options,
+and check unsplit GDSTK directional coverage, allowance classification, and
+complete source vertex multisets. The strict audit supports GDSTK 1.0.1 and
+1.0.2. Install `gdsdiff[cuda-audit]` to select 1.0.2 reproducibly. This applies
+only to the optional audit, not to ordinary CPU, Metal, or unaudited CUDA use.
+The audit records the actual GDSTK version and distinguishes vertex agreement
+from filled coverage agreement. When orthogonal paths differ, it checks exact
+integer winding, not just area. An unqualified version or mismatch returns
+exit 2 without replacing CUDA evidence.
+
+Do not combine the strict requirement with CPU-only evidence options,
 geometry caching, or CPU prefilter/guard options. Optional `--diff-gds` uses
 device fracture and fails closed if the geometry cannot be encoded at the
 diff GDS artifact's existing scale.

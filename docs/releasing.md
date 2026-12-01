@@ -5,8 +5,9 @@ repository or an Actions secret.
 
 ## One-time setup
 
-1. Confirm `gdsdiff` remains unclaimed on both PyPI and TestPyPI immediately
-   before setup. Pending publishers do not reserve a name.
+1. For a first publication, check project-name availability on both indexes;
+   a pending publisher does not reserve a name. For `gdsdiff`, verify the
+   existing publishers instead of creating pending publishers again.
 2. Enable two-factor authentication on the separate PyPI and TestPyPI accounts
    and retain their recovery codes securely.
 3. Create GitHub environments `testpypi` and `pypi`. Protect `pypi` with a
@@ -18,14 +19,41 @@ repository or an Actions secret.
    - Workflow: `release.yml`
    - Environment: `testpypi` on TestPyPI and `pypi` on PyPI
 
-## Candidate and stable sequence
+## Before tagging
 
-- Candidate tags such as `v0.1.0rc1` build once, publish only to TestPyPI, and
-  verify a clean installed package without sourcing third-party dependencies
-  from TestPyPI.
-- Fixes require a new candidate version. Published files are never replaced.
-- A stable tag such as `v0.1.0` builds once, verifies the identical files on
-  TestPyPI, pauses at the protected `pypi` environment, publishes those same
-  files to PyPI, and then creates the GitHub release.
-- The tag must exactly match the version in `pyproject.toml`; the workflow
-  rejects mismatches and prereleases never enter the production job.
+- Confirm the version is unused on both package indexes and the intended
+  commit is green in the hosted CPU matrix and packaging jobs. Keep the
+  changelog under that version and verify `uv lock --check`.
+- Build and inspect the wheel and sdist and run strict Twine checks. Test
+  the plain wheel outside the checkout with `scripts/installed_smoke.py`,
+  with no toolchain in `PATH`. Test the same wheel with the `cuda-audit`
+  extra and `--cpu-audit` to exercise the independent oracle without CUDA.
+- On an NVIDIA host with a CUDA toolchain, run the smoke script from a clean
+  install of the wheel with the `cuda-audit` extra. Build the optional CUDA
+  backend and require the device during the smoke test:
+
+  ```bash
+  uv pip install --python "$SMOKE_PYTHON" --index-url https://pypi.org/simple "${WHEEL}[cuda-audit]" jsonschema
+  "$SMOKE_PYTHON" -m gdsdiff.cuda_setup --exact-diff
+  "$SMOKE_PYTHON" "$CHECKOUT/scripts/installed_smoke.py" --cuda-exact
+  ```
+
+  Run outside the source checkout using absolute paths. The smoke test
+  verifies the ring, allowance clipping, and source inventory with and
+  without the CPU audit. CUDA unavailability is a failure, not a skip.
+
+## After publication is authorized
+
+- The tag must match `pyproject.toml` exactly. `vX.Y.ZrcN` publishes to
+  TestPyPI only; only `vX.Y.Z` can enter the production job. Never reuse a
+  published version to replace files.
+- The workflow builds once, records both SHA-256 hashes, and uploads to
+  TestPyPI. It downloads both files, checks the hashes on the actual bytes,
+  then installs the verified wheel in clean environments. Dependencies are
+  resolved only from production PyPI; both base and audit-oracle smoke tests
+  must pass.
+- A stable tag then pauses at the protected `pypi` environment. Before
+  approving, download the exact TestPyPI wheel, verify it against the build's
+  `SHA256SUMS`, and repeat `--cuda-exact` on that wheel. A failed check means
+  do not approve. The approved job publishes the same build files to PyPI,
+  then creates the GitHub release.

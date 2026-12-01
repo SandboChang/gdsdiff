@@ -18,6 +18,7 @@ _WORKER_NEW_BY_LAYER = None
 _WORKER_PRECISION = 1.0
 _WORKER_BUFFER = None
 _ALIGNED_SPARSE_MAX_CHANGED = 4096
+_CUDA_AUDIT_GDSTK_VERSIONS = ("1.0.1", "1.0.2")
 
 
 @dataclass(frozen=True)
@@ -74,8 +75,12 @@ def _run_unsplit_checked_oracle(old: PolygonBuffer, new: PolygonBuffer) -> Exact
     """Independent reference for CUDA: no stripes, windows, or source reduction."""
     import gdstk
 
-    if gdstk.__version__ != "1.0.1":
-        raise ValueError("CUDA exact audit needs GDSTK 1.0.1")
+    if gdstk.__version__ not in _CUDA_AUDIT_GDSTK_VERSIONS:
+        supported = " or ".join(_CUDA_AUDIT_GDSTK_VERSIONS)
+        raise ValueError(
+            f"CUDA exact audit does not support GDSTK {gdstk.__version__}; "
+            f"use GDSTK {supported} or install 'gdsdiff[cuda-audit]'"
+        )
     old_indices = {layer: np.flatnonzero(old.layer_ids == index) for layer, index in old.layer_table.index_by_layer.items()}
     new_indices = {layer: np.flatnonzero(new.layer_ids == index) for layer, index in new.layer_table.index_by_layer.items()}
     diffs = []

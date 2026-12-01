@@ -106,6 +106,8 @@ The strict CPU audit checks `coverage_match` by layer and direction and
 `policy_match` by layer, direction, and classification. Equal total area is
 not enough. `coverage_vertices_match` and `policy_vertices_match` retain the
 representation comparison, and `inventory_vertices_match` remains required.
+`cpu_oracle_audit.engine` includes the installed qualified GDSTK version,
+for example `gdstk-1.0.2-unsplit-checked`.
 If vertices differ and an exact filled match can't be proved, the audit fails.
 
 ## Read Timings

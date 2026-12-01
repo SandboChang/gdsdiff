@@ -18,6 +18,8 @@ jobs:
   build:
     timeout-minutes: 20
     runs-on: ubuntu-latest
+    outputs:
+      channel: ${{ steps.release-version.outputs.channel }}
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
@@ -27,10 +29,10 @@ jobs:
         with:
           version: ${{ env.UV_VERSION }}
       - name: Verify tag and package versions
+        id: release-version
         shell: bash
         run: |
-          package_version=$(python -c 'import tomllib; print(tomllib.load(open("pyproject.toml", "rb"))["project"]["version"])')
-          test "v$package_version" = "$GITHUB_REF_NAME"
+          python scripts/verify_release.py tag "$GITHUB_REF_NAME" pyproject.toml >> "$GITHUB_OUTPUT"
       - run: uv lock --check
       - run: uv sync --locked --extra test
       - run: uv run --locked --extra test python -m pytest
@@ -79,30 +81,33 @@ jobs:
       - uses: astral-sh/setup-uv@08807647e7069bb48b6ef5acd8ec9567f424441b # v8.1.0
         with:
           version: ${{ env.UV_VERSION }}
-      - name: Install exact TestPyPI release without dependency confusion
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          name: release-distributions
+          path: release
+      - name: Verify TestPyPI release bytes and smoke-test the installed wheel
         shell: bash
         run: |
           version=${GITHUB_REF_NAME#v}
-          uv venv /tmp/gdsdiff-testpypi
-          uv pip install --python /tmp/gdsdiff-testpypi/bin/python --index-url https://pypi.org/simple gdstk numpy jsonschema
-          for attempt in 1 2 3 4 5 6; do
-            if uv pip install --python /tmp/gdsdiff-testpypi/bin/python \
-              --index-url https://test.pypi.org/simple --refresh-package gdsdiff \
-              --no-deps "gdsdiff==$version"; then
-              break
+          verified="$RUNNER_TEMP/gdsdiff-verified"
+          python scripts/verify_release.py testpypi "$version" release/SHA256SUMS "$verified"
+          for mode in base audit; do
+            target="$verified/gdsdiff-$version-py3-none-any.whl"
+            args=()
+            if [[ "$mode" == audit ]]; then
+              target+="[cuda-audit]"
+              args+=(--cpu-audit)
             fi
-            if test "$attempt" -eq 6; then
-              echo "gdsdiff==$version did not become visible on TestPyPI" >&2
-              exit 1
-            fi
-            sleep $((attempt * 10))
+            env_dir="$RUNNER_TEMP/gdsdiff-testpypi-$mode"
+            uv venv --python 3.14 "$env_dir"
+            uv pip install --python "$env_dir/bin/python" --index-url https://pypi.org/simple "$target" jsonschema
+            cd "$RUNNER_TEMP"
+            "$env_dir/bin/python" "$GITHUB_WORKSPACE/scripts/installed_smoke.py" "${args[@]}"
           done
-          cd /tmp
-          /tmp/gdsdiff-testpypi/bin/python "$GITHUB_WORKSPACE/scripts/installed_smoke.py"
 
   pypi:
-    if: ${{ !contains(github.ref_name, 'rc') }}
-    needs: verify-testpypi
+    if: ${{ needs.build.outputs.channel == 'stable' }}
+    needs: [build, verify-testpypi]
     timeout-minutes: 10
     runs-on: ubuntu-latest
     environment: pypi
@@ -118,7 +123,6 @@ jobs:
           packages-dir: release/packages
 
   github-release:
-    if: ${{ !contains(github.ref_name, 'rc') }}
     needs: pypi
     timeout-minutes: 10
     runs-on: ubuntu-latest

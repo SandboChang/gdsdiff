@@ -179,6 +179,8 @@ def _inventory_keys(inventory):
 
 
 def _audit(config, exact, policy, inventory):
+    import gdstk
+
     before, after, _, _ = _independent_inputs(config)
     reference = _run_unsplit_checked_oracle(before.buffer, after.buffer)
     reference_policy = classify_exact_differences(reference, config.allowed_regions, failure_policy=config.failure_policy)
@@ -187,7 +189,7 @@ def _audit(config, exact, policy, inventory):
     policy_match, policy_vertices_match = _coverage_parity(_policy_rows(policy), _policy_rows(reference_policy))
     inventory_match = _inventory_keys(inventory) == _inventory_keys(reference_inventory)
     return {
-        "engine": "gdstk-1.0.1-unsplit-checked",
+        "engine": f"gdstk-{gdstk.__version__}-unsplit-checked",
         "match": coverage_match and policy_match and inventory_match,
         "coverage_match": coverage_match, "policy_match": policy_match,
         "coverage_vertices_match": coverage_vertices_match, "policy_vertices_match": policy_vertices_match,

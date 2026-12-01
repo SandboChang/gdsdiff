@@ -11,6 +11,7 @@ from gdsdiff.backends.cuda_exact import cuda_exact_available, run_cuda_resident_
 from gdsdiff.cli import main
 from gdsdiff.cuda_diff import _inventory_summary, _materialize, _materialize_inventory
 from gdsdiff.exact_diff_markdown import _write_packed_exact_diff_markdown, write_exact_diff_markdown
+from gdsdiff.exact_oracle import _run_unsplit_checked_oracle
 from gdsdiff.extract import extract_gds_polygons
 
 
@@ -63,6 +64,22 @@ def test_cuda_exact_rejects_conflicting_options(tmp_path, options):
     assert _run(paths, tmp_path / "out", *options) == 2
 
 
+@pytest.mark.parametrize("installed", ("1.0.0", "1.0.3", "2.0.0"))
+def test_cuda_audit_reference_requires_a_qualified_gdstk(tmp_path, monkeypatch, installed):
+    paths = _files(tmp_path, [((0, 0), (7, 0), (0, 5))], [])
+    before, after = (extract_gds_polygons(path, top_name="TOP").buffer for path in paths)
+    monkeypatch.setattr(gdstk, "__version__", installed)
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("audit ran a Boolean with an unqualified GDSTK version")
+
+    monkeypatch.setattr(gdstk, "boolean", forbidden)
+    with pytest.raises(ValueError) as exc_info:
+        _run_unsplit_checked_oracle(before, after)
+    message = str(exc_info.value)
+    assert installed in message and "1.0.1 or 1.0.2" in message and "gdsdiff[cuda-audit]" in message
+
+
 @pytest.fixture
 def require_cuda():
     if not cuda_exact_available():
@@ -86,7 +103,24 @@ def test_cuda_exact_compares_general_polygons_without_cpu_boolean(require_cuda, 
         assert r["backend"]["gpu_diff_complete"] and r["exact_fallback"]["cuda_resident"]["swept_layers"] == 1
         assert r["exact_fallback"]["cuda_resident"]["policy_tasks"] > 0
     assert _run(paths, tmp_path / "audit", "--audit-cpu-oracle", "--allow-region", "7:3,both,1,1,7,4,1") == 1
-    assert _read_report(tmp_path / "audit")["exact_fallback"]["cpu_oracle_audit"]["match"]
+    audit = _read_report(tmp_path / "audit")["exact_fallback"]["cpu_oracle_audit"]
+    assert audit["match"] and audit["engine"] == f"gdstk-{gdstk.__version__}-unsplit-checked"
+
+
+def test_cuda_audit_fails_closed_on_unqualified_gdstk_without_affecting_no_audit(require_cuda, tmp_path, monkeypatch):
+    paths = _files(tmp_path, [((0, 0), (7, 0), (0, 5))], [])
+    monkeypatch.setattr(gdstk, "__version__", "1.0.3")
+    out = tmp_path / "audit"
+    gds = tmp_path / "diff.gds"
+    assert _run(paths, out, "--audit-cpu-oracle", "--diff-gds", str(gds)) == 2
+    report = _read_report(out)
+    assert not report["exact_verification_complete"] and not report["backend"]["gpu_diff_complete"]
+    failure, = report["exact_fallback"]["failures"]
+    assert failure["stage"] == "independent-unsplit-audit" and "gdsdiff[cuda-audit]" in failure["reason"]
+    assert not (out / "diff_vertices.jsonl").exists() and not gds.exists()
+    unaudited = tmp_path / "unaudited"
+    assert _run(paths, unaudited) == 1
+    assert _read_report(unaudited)["backend"]["gpu_diff_complete"]
 
 
 def test_cuda_audits_hierarchy_on_the_resolved_common_dbu(require_cuda, tmp_path):
@@ -110,7 +144,11 @@ def test_cuda_exact_does_not_publish_an_audit_mismatch(require_cuda, tmp_path, m
     from gdsdiff import cuda_diff
 
     paths = _files(tmp_path, [((0, 0), (7, 0), (0, 5))], [])
-    monkeypatch.setattr(cuda_diff, "_audit", lambda *args: {"match": False})
+    reference_dir = tmp_path / "shifted-reference"
+    reference_dir.mkdir()
+    shifted_paths = _files(reference_dir, [((1, 0), (8, 0), (1, 5))], [])
+    reference_buffers = tuple(extract_gds_polygons(path, top_name="TOP").buffer for path in shifted_paths)
+    monkeypatch.setattr(cuda_diff, "_run_unsplit_checked_oracle", lambda *args: _run_unsplit_checked_oracle(*reference_buffers))
     out = tmp_path / "out"
     gds = tmp_path / "diff.gds"
     assert _run(paths, out, "--audit-cpu-oracle", "--diff-gds", str(gds)) == 2
@@ -118,6 +156,8 @@ def test_cuda_exact_does_not_publish_an_audit_mismatch(require_cuda, tmp_path, m
     assert report["status"] == "internal-mismatch"
     assert not report["exact_verification_complete"]
     assert report["backend"]["gpu_work_performed"] and not report["backend"]["gpu_diff_complete"]
+    audit = report["exact_fallback"]["cpu_oracle_audit"]
+    assert audit["inventory_vertices_match"] and not audit["coverage_match"]
     assert not (out / "diff_vertices.jsonl").exists() and not gds.exists()
 
 
