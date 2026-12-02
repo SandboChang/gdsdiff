@@ -29,11 +29,11 @@ struct LayerInfo {
     unsigned unsplit_sensitive;
 };
 
-__device__ bool same_point(Point a, Point b) { return a.x == b.x && a.y == b.y; }
+__host__ __device__ bool same_point(Point a, Point b) { return a.x == b.x && a.y == b.y; }
 
-__device__ bool less_point(Point a, Point b) { return a.x < b.x || (a.x == b.x && a.y < b.y); }
+__host__ __device__ bool less_point(Point a, Point b) { return a.x < b.x || (a.x == b.x && a.y < b.y); }
 
-__device__ unsigned cycle_index(unsigned start, unsigned advance, unsigned n) {
+__host__ __device__ unsigned cycle_index(unsigned start, unsigned advance, unsigned n) {
     if (start & 0x80000000) {
         start &= 0x7fffffff;
         return advance <= start ? start - advance : n - (advance - start);
@@ -41,7 +41,7 @@ __device__ unsigned cycle_index(unsigned start, unsigned advance, unsigned n) {
     return advance < n - start ? start + advance : advance - (n - start);
 }
 
-__device__ unsigned least_cycle(PathRef path, bool reverse) {
+__host__ __device__ unsigned least_cycle(PathRef path, bool reverse) {
     const unsigned n = path.count;
     unsigned i = 0, j = 1, prefix = 0;
     while (i < n && j < n && prefix < n) {
@@ -62,11 +62,11 @@ __device__ unsigned least_cycle(PathRef path, bool reverse) {
         }
         prefix = 0;
     }
-    const unsigned start = min(i, j);
+    const unsigned start = i < j ? i : j;
     return reverse ? (n - 1 - start) | 0x80000000 : start;
 }
 
-__device__ unsigned canonical_cycle(PathRef path) {
+__host__ __device__ unsigned canonical_cycle(PathRef path) {
     if (!path.count) return 0;
     const auto forward = least_cycle(path, false);
     const auto reverse = least_cycle(path, true);

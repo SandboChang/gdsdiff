@@ -38,15 +38,36 @@ the independent CPU verdict when the requested GPU run failed.
 For `--require-gpu-diff`, check `backend.gpu_diff_complete` and
 `exact_verification_complete`. Both must be true. Mode `cuda-exact-resident`
 uses device inventory, context proof, directional coverage and policy without
-CPU fallback. `exact_fallback.cuda_resident` distinguishes unsplit sweep
-layers from closed-context groups, records real coverage and policy tasks,
-and counts linked holes. `coverage_batches` counts device launches that share
-sweep workspace. An individual unsplit task is never divided into stripes.
-A rejected compact context can retry the unsplit CUDA
-sweep; the recorded `sparse_decline` does not authorize accepting its partial
-output. Strict failures get exit 2 and no exact geometry artifact references.
-`exact_fallback.coverage_convention` names the method used: checked integer
-filled boundaries, the GDSTK-compatible sweep, or exact source equivalence.
+CPU fallback. `exact_fallback.cuda_resident` reports verified cell reuse,
+inventory proof batches, `orthogonal_groups`, `diagonal_groups`, and the subset
+`mixed_diagonal_groups` that retained context from both inputs. `swept_layers`
+counts unsplit layer jobs. A declined local proof can retry the affected
+layer unsplit; it cannot publish a partial result. `coverage_batches` counts
+emission launches. `policy_tasks` counts clipping jobs, and `policy_contained`
+counts components classified directly by a containing allowance. Strict
+failures get exit 2 and no exact geometry artifact references.
+
+### Strict Memory
+
+- `host_memory` and `device_memory` in `cuda_resident` describe separate
+  working allocations. `limit_bytes` is the admitted cap; `planned_peak_bytes`
+  can include a rejected request. `peak_live_bytes` is the maximum live
+  tracked allocation sum, including CUDA library sort and scan scratch.
+  `allocated_total_bytes` sums allocations over the run, not a peak.
+- `rejected_bytes` is a request, not an allocation or RSS measurement.
+  Numeric `rejected_stage` values identify input (1), inventory (2), context (3),
+  coverage (4), policy (5), fracture (6), and download (7).
+  Host admission for Python evidence is separately planned, not CUDA
+  allocation telemetry. The compatibility normalizer reserves for GDSTK
+  cell-local allocations that its native ledger cannot measure.
+- `memory.host_peak_rss_bytes` is process RSS through report creation where
+  supported, including fixed runtime costs and earlier work in the same
+  process. For RSS through exit use a fresh CLI process and capture the no-GDS
+  runtime separately. Fixed driver and sampled board usage are not part
+  of the comparator-owned CUDA allocation peak.
+- `cleanup_status=0` and `device_memory.live_bytes=0` indicate released
+  comparator buffers. `cuda_release_s` reports completion of cleanup;
+  a strict failure still records its cleanup status.
 
 `exact_fallback.mode` tells you where coverage came from. In
 `gpu-polygon-cuda-orthogonal-source-coverage`, CUDA resolves both directional
@@ -108,12 +129,16 @@ not enough. `coverage_vertices_match` and `policy_vertices_match` retain the
 representation comparison, and `inventory_vertices_match` remains required.
 `cpu_oracle_audit.engine` includes the installed qualified GDSTK version,
 for example `gdstk-1.0.2-unsplit-checked`.
-If vertices differ and an exact filled match can't be proved, the audit fails.
+If vertices differ, equivalence must still be proved by exact winding. The
+nonorthogonal check splits rational slabs at segment crossings, without
+resnapping. If equivalence cannot be proved, the audit fails.
 
 ## Read Timings
 
-- `native_parse_s`: wall time to prepare both inputs. Per-input native stage
-  timings can overlap; do not add them together.
+- `native_parse_s`: wall time to prepare both inputs. For strict streaming it
+  measures initial hierarchy indexing; transforms and batch delivery appear
+  in the CUDA input stage. In other modes, per-input native stage timings
+  can overlap; do not add them together.
 - `gpu_source_record_delta_s`: wall time for record comparison, including
   host packing and transfers. `h2d_upload_s` is already inside it on this
   route; CUDA event times are not process wall time.

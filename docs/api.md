@@ -46,6 +46,12 @@ comparison itself to stay on CUDA after input normalization. Unlike
 of this strict CUDA path, install `gdsdiff[cuda-audit]` or use an already
 qualified GDSTK version (1.0.1 or 1.0.2).
 
+In strict mode, `CompareConfig(..., memory_budget_bytes=limit)` bounds live
+comparator-owned host and CUDA allocations separately. Host admission includes
+materializing the API's full geometry result. The optional CPU audit and fixed
+process/driver costs are outside this allocation budget. Check
+`exact_fallback.cuda_resident` for allocation and cleanup evidence.
+
 Use `backend="cpu", evidence_engine="gdstk-oracle"` without `require_gpu` for
 an independent CPU reference. Pass `audit_cpu_oracle=True` to
 `compare_gds_files` to request a separate read of both inputs after GPU

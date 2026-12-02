@@ -276,9 +276,10 @@ __device__ Error emit_arc(Point a, Point b, Param first, Param last, int directi
     return kOk;
 }
 
+template<class Emit>
 __device__ Error arrange_edge(Point a, Point b, const Point* points, const unsigned* offsets,
-                               const Poly* polys, const unsigned char* sides, const Index& index,
-                               bool intersection, Arc* arcs, unsigned cap, Group* stats, bool grid_proof) {
+                              const Poly* polys, const unsigned char* sides, const Index& index,
+                              bool intersection, bool grid_proof, Emit emit) {
     if (a == b) return kOk;
     const Box box = bounds(a, b);
     Param cur{0, 1}, starts[2]{};
@@ -309,7 +310,7 @@ __device__ Error arrange_edge(Point a, Point b, const Point* points, const unsig
         for (int dir = 0; dir < 2; ++dir) {
             if (prior[dir] != senses[dir]) {
                 if (prior[dir]) {
-                    const auto error = emit_arc(a, b, starts[dir], cur, dir, prior[dir], arcs, cap, stats);
+                    const auto error = emit(a, b, starts[dir], cur, dir, prior[dir]);
                     if (error) return error;
                 }
                 starts[dir] = cur;
@@ -319,7 +320,7 @@ __device__ Error arrange_edge(Point a, Point b, const Point* points, const unsig
         if (next.numerator == next.denominator) {
             for (int dir = 0; dir < 2; ++dir) {
                 if (prior[dir]) {
-                    const auto error = emit_arc(a, b, starts[dir], next, dir, prior[dir], arcs, cap, stats);
+                    const auto error = emit(a, b, starts[dir], next, dir, prior[dir]);
                     if (error) return error;
                 }
             }
@@ -347,8 +348,11 @@ __global__ void arrange(const Point* points, const unsigned* offsets, const unsi
     const unsigned start = offsets[first], end = offsets[last];
     const Index index{refs + first, boxes + 4 * first, leaf_count(last - first)};
     const Point b = points[i + 1 == offsets[lo + 1] ? offsets[lo] : i + 1];
-    const auto error = arrange_edge(points[i], b, points, offsets, polys, sides, index, intersection,
-                                    arcs + kArcFactor * start, kArcFactor * (end - start), stats + g, grid_proof);
+    const auto error = arrange_edge(points[i], b, points, offsets, polys, sides, index, intersection, grid_proof,
+        [&](Point a, Point b, Param p, Param q, int direction, int sense) {
+            return emit_arc(a, b, p, q, direction, sense, arcs + kArcFactor * start,
+                            kArcFactor * (end - start), stats + g);
+        });
     if (error) atomicMax(&stats[g].error, static_cast<unsigned>(error));
 }
 

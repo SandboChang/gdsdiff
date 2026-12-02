@@ -16,7 +16,7 @@ from ..native_cache import content_addressed_library_path, ensure_cached_native_
 from .cuda_ctypes import CudaCtypesUnavailable, _cuda_build_key, _source_path
 
 if TYPE_CHECKING:
-    from ..config import AllowedRegion, LayerSpec
+    from ..config import AllowedRegion, CompareConfig, LayerSpec
     from ..exact_oracle import DiffFragment
     from ..geometry import PolygonBuffer
 
@@ -71,6 +71,18 @@ class _Allowance(C.Structure):
                 ("halo", C.c_uint64)]
 
 
+class _MemoryStats(C.Structure):
+    _fields_ = [
+        *((name, C.c_uint64) for name in ("limit", "planned_peak", "allocated_total", "peak_live", "live",
+                                         "rejected_bytes")),
+        ("rejected_stage", C.c_uint),
+    ]
+
+    def to_dict(self) -> dict[str, int]:
+        return {f"{name}_bytes" if name not in {"rejected_stage", "rejected_bytes"} else name: getattr(self, name)
+                for name, _ in self._fields_}
+
+
 class _ResidentStats(C.Structure):
     _fields_ = [
         *((name, C.c_double) for name in ("input_s", "inventory_s", "context_s", "coverage_s", "policy_s",
@@ -78,11 +90,16 @@ class _ResidentStats(C.Structure):
         ("input_bytes", C.c_uint64),
         *((name, C.c_uint) for name in ("changed_records", "hash_collisions", "swept_layers", "coverage_tasks", "coverage_batches",
                                         "context_groups", "context_records", "sparse_decline",
-                                        "policy_tasks", "holes", "invalid_task", "status")),
+                                        "policy_tasks", "holes", "invalid_task", "status", "orthogonal_groups",
+                                        "diagonal_groups", "mixed_diagonal_groups", "policy_contained",
+                                        "cleanup_status", "sensitive_layers")),
+        *((name, C.c_uint64) for name in ("paired_cells", "paired_shapes", "proof_batches")),
+        ("device_memory", _MemoryStats), ("host_memory", _MemoryStats),
     ]
 
-    def to_dict(self) -> dict[str, int | float]:
-        return {name: getattr(self, name) for name, _ in self._fields_}
+    def to_dict(self) -> dict[str, object]:
+        return {name: getattr(self, name).to_dict() if kind is _MemoryStats else getattr(self, name)
+                for name, kind in self._fields_}
 
 
 class _ResidentResult(C.Structure):
@@ -90,26 +107,77 @@ class _ResidentResult(C.Structure):
                 ("gds", _SweepResult), ("stats", _ResidentStats)]
 
 
+class _LayerInventory(C.Structure):
+    _fields_ = [*((name, C.c_uint64) for name in ("old_count", "old_vertices", "new_count", "new_vertices")),
+                ("key", C.c_uint)]
+
+
+class _FileResult(C.Structure):
+    _fields_ = [("geometry", _ResidentResult), ("layers", C.POINTER(_LayerInventory)), ("old_top", C.c_char_p),
+                ("new_top", C.c_char_p), ("layer_count", C.c_uint), ("ingest_s", C.c_double)]
+
+
 class CudaExactDiffError(CudaCtypesUnavailable):
-    def __init__(self, message: str, stats: dict[str, int | float]):
+    def __init__(self, message: str, stats: dict[str, object]):
         super().__init__(message)
         self.stats = stats
+
+
+class CudaInputNeedsGdstk(CudaExactDiffError):
+    pass
+
+
+class _PackedPoints(Sequence):
+    """A CLI-only view; the native packet must outlive serialization."""
+
+    __slots__ = ("_xy", "_hash")
+
+    def __init__(self, xy):
+        self._xy = xy
+        self._hash = None
+
+    def __len__(self):
+        return len(self._xy)
+
+    def __iter__(self):
+        return (tuple(point) for point in self._xy.tolist())
+
+    def __getitem__(self, key):
+        if isinstance(key, slice):
+            return tuple(map(tuple, self._xy[key].tolist()))
+        return tuple(self._xy[key].tolist())
+
+    def __lt__(self, other):
+        if not isinstance(other, _PackedPoints):
+            return NotImplemented
+        return tuple(self) < tuple(other)
+
+    def __eq__(self, other):
+        if not isinstance(other, _PackedPoints):
+            return NotImplemented
+        return bool(np.array_equal(self._xy, other._xy))
+
+    def __hash__(self):
+        if self._hash is None:
+            self._hash = hash(tuple(self))
+        return self._hash
 
 
 @dataclass(frozen=True)
 class ResidentEvidence:
     layers: tuple[LayerSpec, ...]
     result: _ResidentResult
+    summary_stats: dict[str, object] | None = None
 
     @property
     def changed_count(self) -> int:
         return self.result.inventory.counts.rows
 
     @property
-    def stats(self) -> dict[str, int | float]:
-        return self.result.stats.to_dict()
+    def stats(self) -> dict[str, object]:
+        return self.summary_stats if self.summary_stats is not None else self.result.stats.to_dict()
 
-    def geometry(self, packet: _SweepResult) -> Iterator[tuple[LayerSpec, int, DiffFragment]]:
+    def geometry(self, packet: _SweepResult, *, packed: bool = False) -> Iterator[tuple[LayerSpec, int, DiffFragment]]:
         from ..exact_oracle import DiffFragment
 
         count = packet.counts.vertices
@@ -120,7 +188,8 @@ class ResidentEvidence:
         for i in range(packet.counts.rows):
             row = packet.rows[i]
             start, end = row.vertex_offset, row.vertex_offset + row.vertex_count
-            polygon = tuple(map(tuple, vertices[start:end].tolist()))
+            xy = vertices[start:end]
+            polygon = _PackedPoints(xy) if packed else tuple(map(tuple, xy.tolist()))
             yield self.layers[row.task], row.kind, DiffFragment(polygon, row.box.tuple(), row.twice_area)
 
     def write_inventory(self, markdown: Path, sidecar: Path, preview: int) -> None:
@@ -137,13 +206,82 @@ class ResidentEvidence:
             raise CudaExactDiffError(error.decode("utf-8") if error else "unable to write packed CUDA inventory", self.stats)
 
 
+def _allowances(allowed_regions, indices):
+    from ..semantics import DifferenceDirection
+
+    masks = []
+    for region in allowed_regions:
+        bits = {DifferenceDirection.ADDITION: 2, DifferenceDirection.REMOVAL: 1}.get(region.direction, 3)
+        box = region.bbox if region.bbox is not None else (0, 0, 0, 0)
+        if any(not -(1 << 63) <= v < (1 << 63) for v in box) or region.halo_dbu >= (1 << 64):
+            raise CudaExactDiffError("allowance exceeds packed DBU range", {})
+        for layer in region.layers:
+            if layer in indices:
+                masks.append(_Allowance(_Box(*box), indices[layer], bits, int(region.whole_layer), region.halo_dbu))
+    return (_Allowance * len(masks))(*masks)
+
+
+def _available_host_bytes() -> int:
+    try:
+        available = os.sysconf("SC_AVPHYS_PAGES") * os.sysconf("SC_PAGE_SIZE")
+    except (AttributeError, OSError, ValueError):
+        available = 0
+    return max(0, available)
+
+
+@dataclass(frozen=True)
+class FileEvidence:
+    evidence: ResidentEvidence
+    old_top: str
+    new_top: str
+    counts: dict[LayerSpec, tuple[int, int]]
+    vertex_counts: tuple[int, int]
+    ingest_s: float
+
+
+@contextmanager
+def run_cuda_file_diff(config: CompareConfig, *, diff_gds: bool = False) -> Iterator[FileEvidence]:
+    from ..config import LayerSpec
+
+    key = lambda layer: (layer.layer << 16) | layer.datatype
+    selected = () if config.layers == "all" else tuple(sorted(map(key, config.layers)))
+    regions = {layer: key(layer) for region in config.allowed_regions for layer in region.layers
+               if max(layer.layer, layer.datatype) <= 65535}
+    native_masks = _allowances(config.allowed_regions, regions)
+    keys = (C.c_uint * len(selected))(*selected)
+    budget = config.memory_budget_bytes or 0
+    available_host = _available_host_bytes()
+    host_limit = min(budget, available_host) if budget and available_host else budget or available_host
+    result = _FileResult()
+    library = _library()
+    try:
+        status = library.gds_cuda_exact_files(
+            os.fsencode(config.old_path), os.fsencode(config.new_path),
+            (config.old_top or config.top or "").encode(), (config.new_top or config.top or "").encode(),
+            keys, len(keys), native_masks, len(native_masks), budget, host_limit,
+            int(config.allow_empty_selected_layer), int(config.require_top_name_match), int(diff_gds), C.byref(result),
+        )
+        if status:
+            message = library.gds_cuda_exact_last_error()
+            error = CudaInputNeedsGdstk if status == 2 else CudaExactDiffError
+            raise error(message.decode("utf-8") if message else "bounded CUDA comparison failed", result.geometry.stats.to_dict())
+        rows = tuple(result.layers[i] for i in range(result.layer_count))
+        layers = tuple(LayerSpec(row.key >> 16, row.key & 0xffff) for row in rows)
+        yield FileEvidence(
+            ResidentEvidence(layers, result.geometry), result.old_top.decode(), result.new_top.decode(),
+            {layer: (row.old_count, row.new_count) for layer, row in zip(layers, rows, strict=True)},
+            (sum(row.old_vertices for row in rows), sum(row.new_vertices for row in rows)), result.ingest_s,
+        )
+    finally:
+        library.gds_cuda_exact_release_files(C.byref(result))
+
+
 @contextmanager
 def run_cuda_resident_diff(
     old: PolygonBuffer, new: PolygonBuffer, allowed_regions: tuple[AllowedRegion, ...] = (),
-    *, memory_budget_bytes: int | None = None, diff_gds: bool = False,
+    *, memory_budget_bytes: int | None = None, diff_gds: bool = False, total_budget: bool = False,
+    host_limit: int | None = None,
 ) -> Iterator[ResidentEvidence]:
-    from ..semantics import DifferenceDirection
-
     layers = tuple(sorted(set(old.layer_table.layers) | set(new.layer_table.layers)))
     indices = {layer: i for i, layer in enumerate(layers)}
     # The packed parser already emits contiguous DBU arrays. Keep their NumPy
@@ -160,28 +298,98 @@ def run_cuda_resident_diff(
             layer_map.ctypes.data_as(C.POINTER(C.c_uint)), len(ids), len(layer_map), len(point),
         )
 
-    masks = []
-    for region in allowed_regions:
-        bits = {DifferenceDirection.ADDITION: 2, DifferenceDirection.REMOVAL: 1}.get(region.direction, 3)
-        box = region.bbox if region.bbox is not None else (0, 0, 0, 0)
-        if any(not -(1 << 63) <= v < (1 << 63) for v in box) or region.halo_dbu >= (1 << 64):
-            raise CudaExactDiffError("allowance exceeds packed DBU range", {})
-        for layer in region.layers:
-            if layer in indices:
-                masks.append(_Allowance(_Box(*box), indices[layer], bits, int(region.whole_layer), region.halo_dbu))
-    native_masks = (_Allowance * len(masks))(*masks)
+    native_masks = _allowances(allowed_regions, indices)
     a, b = input_view(old), input_view(new)
     result = _ResidentResult()
     library = _library()
     try:
-        status = library.gds_cuda_exact_diff(C.byref(a), C.byref(b), len(layers), native_masks, len(masks),
-                                            memory_budget_bytes or 0, int(diff_gds), C.byref(result))
+        status = library.gds_cuda_exact_diff(C.byref(a), C.byref(b), len(layers), native_masks, len(native_masks),
+                                            memory_budget_bytes or 0, int(diff_gds), int(total_budget), host_limit or 0,
+                                            C.byref(result))
         if status:
             message = library.gds_cuda_exact_last_error()
             raise CudaExactDiffError(message.decode("utf-8") if message else "CUDA exact diff failed", result.stats.to_dict())
+        del a, b, old, new
         yield ResidentEvidence(layers, result)
     finally:
         library.gds_cuda_exact_release_result(C.byref(result))
+
+
+_PACKETS = ("coverage", "policy", "inventory", "gds")
+
+
+class _JoinedEvidence:
+    """Own completed layer packets, not the normalized inputs."""
+
+    def __init__(self, limit, admit):
+        self.limit = limit
+        self.admit = admit
+        self.layers = []
+        self.packets = {name: [] for name in _PACKETS}
+        self.stats = _ResidentStats().to_dict()
+        self.size = 0
+        self.peak = 0
+
+    def append(self, evidence: ResidentEvidence, reservation: int):
+        layer = len(self.layers)
+        self.layers.extend(evidence.layers)
+        stats = evidence.stats
+        for name in self.stats:
+            if name == "device_memory":
+                for key, value in stats[name].items():
+                    if key == "allocated_total_bytes":
+                        self.stats[name][key] += value
+                    elif key != "limit_bytes":
+                        self.stats[name][key] = max(self.stats[name][key], value)
+                    else:
+                        self.stats[name][key] = max(self.stats[name][key], value)
+            elif name == "host_memory":
+                self.peak = max(self.peak, self.size + stats[name]["peak_live_bytes"])
+                self.stats[name]["allocated_total_bytes"] += stats[name]["allocated_total_bytes"]
+            elif name in ("sparse_decline", "invalid_task", "status", "cleanup_status"):
+                self.stats[name] = stats[name] or self.stats[name]
+            else:
+                self.stats[name] += stats[name]
+        for name in _PACKETS:
+            packet = getattr(evidence.result, name)
+            counts = packet.counts
+            row_bytes, point_bytes = counts.rows * C.sizeof(_Row), counts.vertices * C.sizeof(_Point)
+            if not row_bytes:
+                continue
+            self.admit(reservation + self.size + stats["host_memory"]["live_bytes"] + row_bytes + point_bytes,
+                       "GDSTK compatibility evidence")
+            rows = (_Row * counts.rows)()
+            points = (_Point * counts.vertices)()
+            C.memmove(rows, packet.rows, row_bytes)
+            C.memmove(points, packet.points, point_bytes)
+            self.packets[name].append((layer, counts.holes, rows, points))
+            self.size += row_bytes + point_bytes
+
+    def finish(self, planned: int):
+        self.admit(2 * self.size, "joined CUDA evidence")
+        result = _ResidentResult()
+        for name, pieces in self.packets.items():
+            if not pieces:
+                continue
+            rows = (_Row * sum(len(p[2]) for p in pieces))()
+            points = (_Point * sum(len(p[3]) for p in pieces))()
+            row_offset = point_offset = holes = 0
+            for layer, hole_count, chunk, xy in pieces:
+                C.memmove(C.byref(rows, row_offset * C.sizeof(_Row)), chunk, C.sizeof(chunk))
+                C.memmove(C.byref(points, point_offset * C.sizeof(_Point)), xy, C.sizeof(xy))
+                for i in range(row_offset, row_offset + len(chunk)):
+                    rows[i].task += layer
+                    rows[i].vertex_offset += point_offset
+                row_offset += len(chunk)
+                point_offset += len(xy)
+                holes += hole_count
+            setattr(result, name, _SweepResult(_Counts(len(points), len(rows), holes), rows, points))
+        self.packets.clear()
+        self.stats["host_memory"].update(
+            limit_bytes=self.limit, planned_peak_bytes=max(planned, 2 * self.size),
+            peak_live_bytes=max(self.peak, 2 * self.size), live_bytes=self.size,
+        )
+        return ResidentEvidence(tuple(self.layers), result, self.stats)
 
 
 @dataclass(frozen=True)
@@ -258,8 +466,8 @@ def _build_contract() -> tuple[tuple[str, ...], tuple[Path, ...]]:
     sources = tuple(source_dir / name for name in (
         "cuda_exact.cu", "cuda_exact_geometry.cuh", "cuda_exact_records.cuh", "cuda_exact_context.cuh",
         "cuda_orthogonal.cuh", "cuda_clipper.cuh", "cuda_clipper_workspace.cuh", "cuda_exact_artifacts.hpp",
-        "cuda_exact_fracture.cuh",
-    ))
+        "cuda_exact_fracture.cuh", "cuda_exact_hierarchy.hpp",
+    )) + (source_dir.parent / "gds_hierarchical_input.hpp",)
     return flags, sources
 
 
@@ -302,9 +510,16 @@ def _library() -> C.CDLL:
     library.gds_cuda_exact_sweep.restype = C.c_int
     library.gds_cuda_exact_diff.argtypes = [
         C.POINTER(_PolygonInput), C.POINTER(_PolygonInput), C.c_uint, C.POINTER(_Allowance), C.c_uint,
-        C.c_uint64, C.c_uint, C.POINTER(_ResidentResult),
+        C.c_uint64, C.c_uint, C.c_uint, C.c_uint64, C.POINTER(_ResidentResult),
     ]
     library.gds_cuda_exact_diff.restype = C.c_int
+    library.gds_cuda_exact_files.argtypes = [
+        C.c_char_p, C.c_char_p, C.c_char_p, C.c_char_p, C.POINTER(C.c_uint), C.c_uint,
+        C.POINTER(_Allowance), C.c_uint, C.c_uint64, C.c_uint64, C.c_uint, C.c_uint, C.c_uint, C.POINTER(_FileResult),
+    ]
+    library.gds_cuda_exact_files.restype = C.c_int
+    library.gds_cuda_exact_release_files.argtypes = [C.POINTER(_FileResult)]
+    library.gds_cuda_exact_release_files.restype = None
     library.gds_cuda_exact_release_result.argtypes = [C.POINTER(_ResidentResult)]
     library.gds_cuda_exact_release_result.restype = None
     library.gds_cuda_exact_write_inventory.argtypes = [

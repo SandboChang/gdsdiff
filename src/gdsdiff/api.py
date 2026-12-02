@@ -177,6 +177,7 @@ def compare_gds_files(
     use_native_geometry_guard: bool = False,
     exact_component_backend: str = "none",
     command: tuple[str, ...] = (),
+    _cli_report_only: bool = False,
 ) -> CompareRunResult:
     start = perf_counter()
     exact = exact or config.evidence_engine == EvidenceEngine.GDSTK_ORACLE
@@ -191,7 +192,8 @@ def compare_gds_files(
 
             result = _compare_cuda_exact(config, diff_gds_path=diff_gds_path, markdown_path=markdown_path,
                                          exact_diff_markdown_path=exact_diff_markdown_path,
-                                         audit_cpu_oracle=audit_cpu_oracle, command=command, start=start)
+                                         audit_cpu_oracle=audit_cpu_oracle, command=command, start=start,
+                                         report_only=_cli_report_only)
         else:
             backend_info = _select_backend(config, exact=exact)
             try:

@@ -75,6 +75,7 @@ gdsdiff = [
   "py.typed",
   "schemas/*.json",
   "native_src/*.cpp",
+  "native_src/*.hpp",
   "native_src/gdsdiff/*",
 ]
 

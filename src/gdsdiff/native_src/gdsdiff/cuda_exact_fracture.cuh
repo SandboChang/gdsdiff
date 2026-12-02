@@ -24,12 +24,12 @@ __global__ void plan_fracture(const GeometryRow* rows, unsigned count, size_t* s
 
 __device__ void write_gds_polygon(Workspace& workspace, GeometrySink sink, GeometryRow row, PathRef polygon,
                                   std::int64_t scale) {
-    const unsigned slot = atomicAdd(&sink.counts->rows, 1);
-    const unsigned first = atomicAdd(&sink.counts->vertices, polygon.count);
-    if (slot >= sink.row_capacity || first > sink.point_capacity || polygon.count > sink.point_capacity - first) {
+    unsigned slot, first;
+    if (!reserve_geometry(sink, polygon.count, slot, first)) {
         workspace.fail(Status::output_exhausted);
         return;
     }
+    if (!sink.rows) return;
     row.vertex_offset = first;
     row.vertex_count = polygon.count;
     for (unsigned i = 0; i < polygon.count; ++i) {
@@ -123,13 +123,14 @@ __device__ void fracture_polygon(Workspace& memory, GeometrySink sink, GeometryR
     }
 }
 
-__global__ void fracture_gds(const GeometryRow* rows, const Point* points, unsigned count, const size_t* offsets,
-                             unsigned char* bytes, GeometrySink sink, Status* statuses) {
-    const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= count) return;
+__global__ void fracture_gds(const GeometryRow* rows, const Point* points, unsigned first, unsigned stop,
+                             const size_t* offsets, size_t base, unsigned char* bytes, GeometrySink sink,
+                             Status* statuses) {
+    const unsigned i = first + blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= stop) return;
     const auto row = rows[i];
     const auto start = offsets[i], end = offsets[i + 1];
-    Workspace workspace{end > start ? bytes + start : nullptr, end - start};
+    Workspace workspace{end > start ? bytes + (start - base) : nullptr, end - start};
     const PathRef polygon{points + row.vertex_offset, row.vertex_count};
     if (!gds_encodable(row)) {
         workspace.fail(Status::coordinate_range);

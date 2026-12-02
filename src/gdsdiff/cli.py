@@ -108,6 +108,10 @@ def build_parser(
         "--require-gpu-diff", action="store_true",
         help="Require a complete CUDA exact diff, including coverage, source inventory, and allowances. Never fall back to a CPU diff.",
     )
+    parser.add_argument(
+        "--memory-budget-bytes", type=int, metavar="BYTES",
+        help="With --require-gpu-diff, cap owned host and CUDA working memory separately.",
+    )
     parser.add_argument("--quiet", action="store_true")
     return parser
 
@@ -151,6 +155,8 @@ def _main(
         json_report_path, diff_gds_path, markdown_path, exact_diff_markdown_path = _resolve_artifact_paths(args)
         if args.require_gpu_diff and args.force_geometry_prefilter:
             raise ValueError("--require-gpu-diff cannot use --force-geometry-prefilter")
+        if args.memory_budget_bytes is not None and not args.require_gpu_diff:
+            raise ValueError("--memory-budget-bytes requires --require-gpu-diff")
         evidence_engine = _resolve_evidence_engine(
             args.evidence_engine,
             args.backend,
@@ -175,6 +181,7 @@ def _main(
             geometry_cache_dir=args.geometry_cache_dir,
             require_gpu=args.require_gpu,
             require_gpu_diff=args.require_gpu_diff,
+            memory_budget_bytes=args.memory_budget_bytes,
         )
         result = compare_gds_files(
             config,
@@ -190,6 +197,7 @@ def _main(
             use_native_geometry_guard=args.native_geometry_guard,
             exact_component_backend=args.exact_component_backend,
             command=(prog, *argv),
+            _cli_report_only=True,
         )
     except Exception as exc:
         print(f"{prog}: {exc}", file=sys.stderr)

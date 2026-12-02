@@ -58,15 +58,28 @@ python -m gdsdiff before.gds after.gds --backend cuda --require-gpu-diff --outpu
 `--require-gpu-diff` accepts `--backend cuda` or `auto` (CUDA only). The Python
 equivalent is `CompareConfig(..., require_gpu_diff=True)`. It runs full-vertex
 inventory comparison, closed same-layer context proof, directional coverage and
-holes, and allowance clipping on CUDA. Host work reads and normalizes the GDS
-inputs and serializes the finished evidence. For sparse changes the device can
-prove the omitted source inventory matches exactly, retain closed same-layer
-context and compute orthogonal filled boundaries on the integer grid. A
-diagonal source edge does not disqualify the result by itself. The arrangement
-must still prove the retained crossings and output topology; if it declines,
-the device runs the unsplit GDSTK-compatible sweep. Failed geometry checks,
-device errors, or insufficient workspace exit 2 without CPU diff fallback or
-partial exact geometry. Regular `--require-gpu`, CPU, and Metal are unchanged.
+holes, and allowance classification on CUDA. Strict ingest indexes cell-local
+records and placements and uploads checked DBU batches, not a flattened pair.
+Equal definitions at verified placements are compared once; remaining records
+are matched by exact normalized vertices and multiplicity even when hierarchies
+differ. GDS features outside the integer reader use cell-local GDSTK
+normalization, not GDSTK coverage.
+
+For sparse changes, CUDA keeps the complete closed same-layer contact context,
+including matched touchers. Orthogonal groups keep their integer arrangement.
+Independent diagonal groups can use the general CUDA sweep if their exact
+directional boundaries certify its output. This can include matched diagonal
+touchers; a bounding box alone is not sufficient. A rejected group sends
+only its affected layer to the budget-admitted unsplit sweep. Failed checks,
+device errors, or insufficient memory exit 2 without CPU diff fallback or
+partial exact geometry. Allowance windows never crop the comparison.
+
+Set `--memory-budget-bytes BYTES` in strict CUDA mode to cap comparator-owned
+host and device working allocations separately. This includes input staging,
+sort scratch, coverage, policy, and retained evidence, but not fixed Python
+or CUDA driver usage. The default uses bounded batches and available memory;
+the on-disk GDS size is not a universal memory limit. Regular
+`--require-gpu`, CPU, and Metal are unchanged.
 
 Add `--audit-cpu-oracle` to read the inputs independently after device cleanup
 and check unsplit GDSTK directional coverage, allowance classification, and
@@ -74,16 +87,17 @@ complete source vertex multisets. The strict audit supports GDSTK 1.0.1 and
 1.0.2. Install `gdsdiff[cuda-audit]` to select 1.0.2 reproducibly. This applies
 only to the optional audit, not to ordinary CPU, Metal, or unaudited CUDA use.
 The audit records the actual GDSTK version and distinguishes vertex agreement
-from filled coverage agreement. When orthogonal paths differ, it checks exact
-integer winding, not just area. An unqualified version or mismatch returns
-exit 2 without replacing CUDA evidence.
+from filled coverage agreement. When paths differ, it checks winding using
+integer orthogonal or exact rational slabs, not just area. The opt-in CPU audit
+runs separately from the strict allocation budget. An unqualified version or
+mismatch returns exit 2 without replacing CUDA evidence.
 
 Do not combine the strict requirement with CPU-only evidence options,
 geometry caching, or CPU prefilter/guard options. Optional `--diff-gds` uses
 device fracture and fails closed if the geometry cannot be encoded at the
 diff GDS artifact's existing scale.
 
-The native GPU evidence path supports translation and unit-magnification
+Outside strict CUDA, the native GPU evidence path supports translation and unit-magnification
 single references rotated by multiples of 90 degrees with no reflection or
 absolute transform flags. Array references with nonidentity transforms and
 other unsupported records have explicit diagnostics.

@@ -235,6 +235,10 @@ class CompareConfig:
             raise ValueError("tile_size must be positive")
         if self.memory_budget_bytes is not None and self.memory_budget_bytes <= 0:
             raise ValueError("memory_budget_bytes must be positive when set")
+        if self.require_gpu_diff and self.memory_budget_bytes is not None and (
+            type(self.memory_budget_bytes) is not int or self.memory_budget_bytes >= 1 << 64
+        ):
+            raise ValueError("strict CUDA memory_budget_bytes must be an unsigned 64-bit byte count")
         object.__setattr__(self, "allowed_regions", tuple(self.allowed_regions))
 
     def to_json_dict(self) -> dict[str, object]:

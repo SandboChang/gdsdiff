@@ -38,6 +38,11 @@
 - For a fully GPU-computed diff, pass `--backend cuda --require-gpu-diff`.
   Check `backend.gpu_diff_complete`, exactness, and
   `exact_fallback.cuda_resident`. This path cannot fall back to a CPU diff.
+  Check `swept_layers`, the orthogonal and diagonal group counts, and
+  `sparse_decline` before inferring the coverage scope. Use
+  `--memory-budget-bytes` for a strict working-allocation limit. A rejected
+  request is not an observed peak; distinguish the host/device ledgers from
+  fresh-process RSS and fixed CUDA runtime usage.
   Its optional `--audit-cpu-oracle` uses independent input normalization and
   the unsplit checked GDSTK sweep after GPU cleanup. The audited versions are
   1.0.1 and 1.0.2; the `cuda-audit` install extra selects 1.0.2. Check exact filled

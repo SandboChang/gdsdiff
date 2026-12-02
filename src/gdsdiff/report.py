@@ -179,16 +179,21 @@ class CompareReport:
     def write_json(self, path: str | Path, *, indent: int | None = 2) -> Path:
         path = Path(path)
         path.parent.mkdir(parents=True, exist_ok=True)
-        data = self.to_json(indent=indent)
+        streamed = self.exact_fallback.get("mode") == "cuda-exact-resident"
+        data = self.to_json_dict() if streamed else self.to_json(indent=indent)
         fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
         try:
             with os.fdopen(fd, "w", encoding="utf-8") as handle:
-                handle.write(data)
+                if streamed:
+                    json.dump(data, handle, indent=indent, sort_keys=True)
+                else:
+                    handle.write(data)
                 handle.write("\n")
                 handle.flush()
                 os.fsync(handle.fileno())
             os.replace(tmp_name, path)
-        except Exception:
+        except BaseException:
+            Path(tmp_name).unlink(missing_ok=True)
             raise
         return path
 

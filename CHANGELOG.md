@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+- Stream strict CUDA input from the hierarchy instead of flattening both
+  layouts. Keep certified diagonal changes local, including closed matched
+  contacts, without replacing strict coverage with a CPU result.
+- Add `--memory-budget-bytes` for strict CUDA comparisons and report planned,
+  allocated, rejected, and peak working memory separately for host and device.
+- Check exact nonorthogonal filled equivalence when a CPU audit uses different
+  fractures or hole bridges.
+
 ## 0.2.0
 
 - Add `--require-gpu-diff` and `CompareConfig(require_gpu_diff=True)` to

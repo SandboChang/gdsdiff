@@ -6,7 +6,7 @@ import pytest
 import numpy as np
 
 from gdsdiff._boolean_evidence import _BooleanEvidenceError, _checked_gdstk_boolean
-from gdsdiff._filled_coverage_audit import same_orthogonal_filled_coverage
+from gdsdiff._filled_coverage_audit import same_filled_coverage, same_orthogonal_filled_coverage
 from gdsdiff.backends.cuda_exact import CudaExactDiffError, SweepTask, cuda_exact_available, run_cuda_resident_diff, run_cuda_sweep_tasks
 from gdsdiff.config import AllowedRegion, LayerSpec
 from gdsdiff.exact_diff_markdown import _canonical_inventory_points, build_polygon_inventory_delta
@@ -245,6 +245,38 @@ def test_cuda_unsplit_includes_distant_scanbeam_events():
         assert Counter((d, _canonical_inventory_points(f.points)) for _, d, f in result.geometry(result.result.coverage)) == expected
 
 
+@pytest.mark.parametrize("reverse", (False, True))
+def test_cuda_keeps_one_sided_diagonal_fractures_local(reverse):
+    shapes = (
+        ((-20, -20), (-4, -20), (-4, -3)),
+        ((-20, -20), (-4, -3), (-20, -3)),
+        ((18, -20), (25, -20), (18, -9)),
+        _rect(30, -8, 39, 1),
+    )
+    a, b = (shapes, ()) if reverse else ((), shapes)
+    with run_cuda_resident_diff(_with_unchanged_layer(a), _with_unchanged_layer(b)) as result:
+        assert result.stats["diagonal_groups"] == 1
+        assert result.stats["orthogonal_groups"] == 2
+        assert result.stats["sparse_decline"] == result.stats["swept_layers"] == 0
+        assert result.changed_count == 4
+        rows = list(result.geometry(result.result.coverage))
+        assert {direction for _, direction, _ in rows} == {int(not reverse)}
+        assert same_filled_coverage((f.points for _, _, f in rows), shapes)
+
+
+def test_cuda_certifies_a_diagonal_contact_with_matched_context():
+    old = (((0, 0), (20, 0), (20, 10)),)
+    added = ((0, 0), (20, 10), (0, 10))
+    before, after = _with_unchanged_layer(old), _with_unchanged_layer(old + (added,))
+    with run_cuda_resident_diff(before, after) as result:
+        assert result.changed_count == 1
+        assert result.stats["context_records"] == 3
+        assert result.stats["mixed_diagonal_groups"] == result.stats["diagonal_groups"] == 1
+        assert result.stats["swept_layers"] == 0
+        (_, direction, fragment), = result.geometry(result.result.coverage)
+        assert direction == 1 and same_filled_coverage([fragment.points], [added])
+
+
 def test_cuda_sparse_coverage_preserves_a_ring_from_mixed_source_edges():
     old = (((0, 0), (12, 0), (12, 12)), ((0, 0), (12, 12), (0, 12)))
     new = (_rect(2, 2, 10, 10),)
@@ -285,3 +317,25 @@ def test_cuda_sweep_respects_python_operand_order_and_resident_identity_proof():
     with run_cuda_resident_diff(_buffer(before), _buffer(after)) as result:
         assert result.changed_count == result.stats["swept_layers"] == 0
         assert not list(result.geometry(result.result.coverage))
+
+
+def test_cuda_inventory_resolves_record_hash_collision_with_exact_vertices():
+    mask = (1 << 64) - 1
+
+    def mix(value):
+        value = ((value ^ (value >> 30)) * 0xbf58476d1ce4e5b9) & mask
+        value = ((value ^ (value >> 27)) * 0x94d049bb133111eb) & mask
+        return value ^ (value >> 31)
+
+    # For one-vertex records the final FNV multiplication receives the
+    # same bits for these different coordinates. They must not cancel.
+    start, prime = mix(1), 0x100000001b3
+    y = ((start * prime) & mask) ^ (((start ^ 1) * prime) & mask)
+    if y >= 1 << 63:
+        y -= 1 << 64
+    a, b = ((0, 0),), ((1, y),)
+    with run_cuda_resident_diff(_buffer((a,)), _buffer((b,))) as result:
+        assert result.stats["hash_collisions"] == 1
+        assert result.changed_count == 2
+        assert not list(result.geometry(result.result.coverage))
+        assert {(direction, f.points) for _, direction, f in result.geometry(result.result.inventory)} == {(0, a), (1, b)}

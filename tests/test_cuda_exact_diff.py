@@ -140,6 +140,94 @@ def test_cuda_audits_hierarchy_on_the_resolved_common_dbu(require_cuda, tmp_path
     assert report["exact_fallback"]["cpu_oracle_audit"]["match"]
 
 
+def test_cuda_bounds_the_stream_and_fails_before_reserving_oversized_memory(require_cuda, tmp_path):
+    paths = _files(tmp_path, [], [((0, 0), (7, 0), (0, 5))])
+    out = tmp_path / "limited"
+    assert _run(paths, out, "--memory-budget-bytes", "512") == 2
+    report = _read_report(out)
+    stats = report["exact_fallback"]["cuda_resident"]
+    assert not report["exact_verification_complete"]
+    assert stats["host_memory"]["rejected_bytes"] > stats["host_memory"]["limit_bytes"] == 512
+    assert stats["host_memory"]["peak_live_bytes"] <= 512
+    assert stats["device_memory"]["live_bytes"] == stats["cleanup_status"] == 0
+    assert not (out / "diff_vertices.jsonl").exists()
+
+
+def test_cuda_rejects_an_indivisible_sweep_before_large_allocation(require_cuda, tmp_path):
+    shapes = [((i * 15, 0), (i * 15 + 12, 3), (i * 15 + 2, 10)) for i in range(340)]
+    paths = _files(tmp_path, shapes, [])
+    out = tmp_path / "limited"
+    assert _run(paths, out, "--memory-budget-bytes", str(256 << 10)) == 2
+    report = _read_report(out)
+    stats = report["exact_fallback"]["cuda_resident"]
+    memory = stats["device_memory"]
+    assert memory["planned_peak_bytes"] > memory["limit_bytes"] >= memory["peak_live_bytes"]
+    assert memory["rejected_bytes"] > 700_000
+    assert memory["live_bytes"] == stats["cleanup_status"] == 0
+    assert not report["exact_verification_complete"]
+    assert not (out / "diff_vertices.jsonl").exists()
+
+
+@pytest.mark.parametrize("spacing", (0, 20))
+def test_cuda_partitions_exact_inventory_across_different_repetition_layouts(require_cuda, tmp_path, spacing):
+    p, q = (tmp_path / name for name in ("before.gds", "after.gds"))
+    for path, spans in ((p, ((0, 20000),)), (q, ((0, 10000), (10000, 10000)))):
+        library = gdstk.Library(unit=1e-6, precision=1e-6)
+        leaf = library.new_cell("leaf")
+        leaf.add(gdstk.rectangle((1, 1), (6, 7), layer=7, datatype=3))
+        top = library.new_cell("TOP")
+        for start, length in spans:
+            top.add(gdstk.Reference(leaf, (start * spacing, 0), columns=length, rows=1, spacing=(spacing, 0)))
+        library.write_gds(path)
+    out = tmp_path / "proof"
+    cap = 2 << 20
+    assert _run((p, q), out, "--memory-budget-bytes", str(cap)) == 0
+    report = _read_report(out)
+    stats = report["exact_fallback"]["cuda_resident"]
+    assert report["exact_verification_complete"]
+    assert report["old_input"]["input_mode"] == "native-hierarchy-stream"
+    assert report["old_input"]["polygon_count"] == report["new_input"]["polygon_count"] == 20000
+    assert stats["paired_cells"] == stats["changed_records"] == stats["swept_layers"] == 0
+    assert stats["proof_batches"] > 1
+    assert max(stats[f"{domain}_memory"]["peak_live_bytes"] for domain in ("host", "device")) <= cap
+
+
+def test_cuda_streams_a_sparse_edit_over_a_large_symbolic_array(require_cuda, tmp_path):
+    p, q = (tmp_path / name for name in ("before.gds", "after.gds"))
+    for path in (p, q):
+        library = gdstk.Library(unit=1e-6, precision=1e-6)
+        leaf = library.new_cell("leaf")
+        leaf.add(gdstk.rectangle((0, 0), (3, 4), layer=7, datatype=3))
+        top = library.new_cell("TOP")
+        top.add(gdstk.Reference(leaf, (0, 0), columns=1000, rows=1000, spacing=(10, 20)))
+        if path == q:
+            top.add(gdstk.Polygon(((10100, 5), (10111, 6), (10101, 9)), layer=7, datatype=3))
+        library.write_gds(path)
+    out = tmp_path / "proof"
+    assert _run((p, q), out, "--memory-budget-bytes", str(2 << 20)) == 1
+    report = _read_report(out)
+    stats = report["exact_fallback"]["cuda_resident"]
+    assert report["old_input"]["polygon_count"] == 1000000
+    assert report["inventory_delta_count"] == stats["paired_shapes"] == stats["diagonal_groups"] == 1
+    assert stats["context_records"] == 1 and stats["swept_layers"] == 0
+
+
+def test_cuda_compatible_path_normalization_keeps_inventory_and_fill(require_cuda, tmp_path):
+    p, q = (tmp_path / name for name in ("before.gds", "after.gds"))
+    for path in (p, q):
+        library = gdstk.Library(unit=1e-6, precision=1e-9)
+        leaf = library.new_cell("leaf")
+        leaf.add(gdstk.FlexPath([(0, 0), (5, 0), (5, 5 if path == p else 6)], 1.0,
+                                simple_path=True, ends="round", layer=7, datatype=3))
+        library.new_cell("TOP").add(gdstk.Reference(leaf, (8, 2), rotation=pi / 4, magnification=1.2))
+        library.write_gds(path)
+    out = tmp_path / "audit"
+    assert _run((p, q), out, "--audit-cpu-oracle") == 1
+    report = _read_report(out)
+    assert report["old_input"]["input_mode"] == "gdstk-cell-local"
+    assert report["exact_fallback"]["cpu_oracle_audit"]["match"]
+
+
 def test_cuda_exact_does_not_publish_an_audit_mismatch(require_cuda, tmp_path, monkeypatch):
     from gdsdiff import cuda_diff
 

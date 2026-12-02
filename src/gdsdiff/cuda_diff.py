@@ -1,23 +1,23 @@
 from __future__ import annotations
 
+import sys
 from collections import Counter, defaultdict
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from time import perf_counter
 
-from ._filled_coverage_audit import same_orthogonal_filled_coverage
+from ._filled_coverage_audit import same_filled_coverage
 from .api import (
-    CompareRunResult, _GpuComparisonUnavailable, _extract_pair, _gpu_polygon_native_inputs,
-    _input_json, _layer_summaries, _native_polygon_input_json, _neutral_compare_status,
+    CompareRunResult, _GpuComparisonUnavailable, _extract_pair,
+    _input_json, _neutral_compare_status,
     _neutral_evidence_report_fields, _record_exact_markdown_artifacts, _validate_native_comparison_grid,
     _write_gpu_polygon_unavailable_markdown,
 )
-from .backends.cuda_exact import CudaExactDiffError, ResidentEvidence, run_cuda_resident_diff
-from .backends.polygon_extract_ctypes import PolygonExtractCtypesUnavailable
+from .backends.cuda_exact import CudaExactDiffError, CudaInputNeedsGdstk, ResidentEvidence, run_cuda_file_diff
 from .config import CompareConfig
-from .diff_gds import write_diff_gds
+from .diff_gds import _write_packed_diff_gds
 from .exact_diff_markdown import (
     PolygonInventoryDelta, PolygonInventoryRecord, _PackedInventorySummary, _canonical_inventory_points,
     _write_packed_exact_diff_markdown, build_polygon_inventory_delta,
@@ -50,35 +50,74 @@ def _independent_inputs(config: CompareConfig):
     return old, new, _input_json(old, a.to_json()), _input_json(new, b.to_json())
 
 
-def _inputs(config: CompareConfig):
-    old_top, new_top = config.old_top or config.top, config.new_top or config.top
-    native_eligible = (
-        old_top is not None and new_top is not None and config.path_policy == PathPolicy.GDSTK
-        and (config.layers == "all" or all(max(layer.layer, layer.datatype) <= 32767 for layer in config.layers))
-    )
-    if native_eligible:
-        try:
-            _validate_native_comparison_grid(config)
-            old, new, native_timings = _gpu_polygon_native_inputs(
-                replace(config, geometry_cache_dir=None), old_top_name=old_top, new_top_name=new_top, compute_hashes=False,
-            )
-        except (PolygonExtractCtypesUnavailable, _GpuComparisonUnavailable, OSError):
-            pass
-        else:
-            if old.oracle_reuse_eligible and new.oracle_reuse_eligible:
-                return (old, new, _native_polygon_input_json(config.old_path, old_top, old),
-                        _native_polygon_input_json(config.new_path, new_top, new), native_timings)
-    # Parsing, path polygonization, and grid normalization may use GDSTK.
-    # Neither parsing route invokes its Boolean engine or computes the delta.
-    return (*_independent_inputs(config), {})
+@contextmanager
+def _resident_inputs(config: CompareConfig, *, diff_gds: bool):
+    with ExitStack() as stack:
+        bounded = None
+        native_eligible = config.path_policy == PathPolicy.GDSTK and (
+            config.layers == "all" or all(max(layer.layer, layer.datatype) <= 65535 for layer in config.layers)
+        )
+        if native_eligible:
+            try:
+                _validate_native_comparison_grid(config)
+                bounded = stack.enter_context(run_cuda_file_diff(config, diff_gds=diff_gds))
+            except (CudaInputNeedsGdstk, _GpuComparisonUnavailable):
+                pass
+        if bounded is not None:
+            counts = bounded.counts
+
+            def summary(index, path, name):
+                selected = [layer.to_json() for layer, pair in counts.items() if pair[index]]
+                return {"path": str(path), "selected_top": name, "input_mode": "native-hierarchy-stream",
+                        "native_polygon_parse_complete": True, "layers": selected,
+                        "polygon_count": sum(pair[index] for pair in counts.values()),
+                        "vertex_count": bounded.vertex_counts[index]}
+
+            yield (bounded.evidence, summary(0, config.old_path, bounded.old_top),
+                   summary(1, config.new_path, bounded.new_top), counts, bounded.ingest_s)
+            return
+
+        from ._cuda_compat_input import run_cuda_compat_diff
+
+        compatible, metadata, raw, errors = stack.enter_context(run_cuda_compat_diff(config, diff_gds=diff_gds))
+        counts = compatible.counts
+        inputs = []
+        for i, name in enumerate((compatible.old_top, compatible.new_top)):
+            inputs.append(metadata[i].to_json() | {
+                "selected_top": name, "input_mode": "gdstk-cell-local",
+                "layers": [layer.to_json() for layer, pair in counts.items() if pair[i]],
+                "raw_polygon_count": raw[i], "polygon_count": sum(pair[i] for pair in counts.values()),
+                "vertex_count": compatible.vertex_counts[i], "max_snap_error_dbu": str(errors[i]),
+            })
+        yield compatible.evidence, *inputs, counts, compatible.ingest_s
 
 
-def _materialize(evidence: ResidentEvidence, config: CompareConfig) -> tuple[ExactOracleResult, PolicyClassificationResult]:
+def _admit_python_evidence(evidence: ResidentEvidence, stats: dict, want_gds: bool, packed: bool) -> None:
+    host = stats["host_memory"]
+    packets = (evidence.result.coverage, evidence.result.policy, evidence.result.gds)
+    # Tuple vertices are substantially larger than packed int64 pairs. Reserve
+    # for both Python results and the working row used by the serializers.
+    counts = [item.counts for item in packets[:3 if want_gds else 2]]
+    requested = sum(int(c.rows) * 1024 for c in counts)
+    if packed:
+        largest = max((packet.rows[i].vertex_count for packet in packets for i in range(packet.counts.rows)), default=0)
+        requested += 480 * largest
+    else:
+        requested += sum(int(c.vertices) * 160 for c in counts)
+    planned = host["live_bytes"] + requested
+    host["planned_python_evidence_bytes"] = requested
+    host["planned_peak_bytes"] = max(host["planned_peak_bytes"], planned)
+    if host["limit_bytes"] and planned > host["limit_bytes"]:
+        host.update(rejected_bytes=requested, rejected_stage="python-evidence")
+        raise CudaExactDiffError("Python evidence exceeds host memory budget", stats)
+
+
+def _materialize(evidence: ResidentEvidence, config: CompareConfig, *, packed: bool = False) -> tuple[ExactOracleResult, PolicyClassificationResult]:
     coverage = defaultdict(lambda: ([], []))
     classified = defaultdict(lambda: ([], []))
-    for layer, direction, fragment in evidence.geometry(evidence.result.coverage):
+    for layer, direction, fragment in evidence.geometry(evidence.result.coverage, packed=packed):
         coverage[layer][direction].append(fragment)
-    for layer, kind, fragment in evidence.geometry(evidence.result.policy):
+    for layer, kind, fragment in evidence.geometry(evidence.result.policy, packed=packed):
         expected = kind >= 4
         classified[layer][expected].append(
             _component_from_fragment(layer, _DIRECTIONS[kind % 2], "expected" if expected else "unexpected", fragment)
@@ -87,7 +126,8 @@ def _materialize(evidence: ResidentEvidence, config: CompareConfig) -> tuple[Exa
     policy_layers = []
     for layer in evidence.layers:
         left, right = map(tuple, coverage[layer])
-        layer_diffs.append(LayerExactDiff(layer, left, right, tuple(sorted(left + right, key=_fragment_sort_key))))
+        xor = left + right if packed else tuple(sorted(left + right, key=_fragment_sort_key))
+        layer_diffs.append(LayerExactDiff(layer, left, right, xor))
         outside, allowed = classified[layer]
         policy_layers.append(LayerPolicyResult(layer, tuple(allowed), tuple(outside)))
     return ExactOracleResult(tuple(layer_diffs)), PolicyClassificationResult(
@@ -104,19 +144,8 @@ def _materialize_inventory(evidence: ResidentEvidence) -> PolygonInventoryDelta:
     return PolygonInventoryDelta(tuple(inventory[0]), tuple(inventory[1]))
 
 
-def _gds_serialization_rows(evidence: ResidentEvidence, policy: PolicyClassificationResult) -> PolicyClassificationResult:
-    parts = defaultdict(lambda: ([], []))
-    for layer, kind, fragment in evidence.geometry(evidence.result.gds):
-        expected = kind >= 4
-        parts[layer][expected].append(_component_from_fragment(
-            layer, _DIRECTIONS[kind % 2], "expected" if expected else "unexpected", fragment,
-        ))
-    return replace(policy, layers=tuple(LayerPolicyResult(layer, tuple(allowed), tuple(outside))
-                                        for layer, (outside, allowed) in sorted(parts.items())))
-
-
 @contextmanager
-def _stage_diff_gds(path: str | Path | None, evidence: ResidentEvidence, policy: PolicyClassificationResult):
+def _stage_diff_gds(path: str | Path | None, evidence: ResidentEvidence):
     if path is None:
         yield
         return
@@ -126,8 +155,7 @@ def _stage_diff_gds(path: str | Path | None, evidence: ResidentEvidence, policy:
         raise IsADirectoryError(target)
     with TemporaryDirectory(prefix=".gdsdiff-gds-", dir=target.parent) as dirpath:
         temporary = Path(dirpath) / "diff.gds"
-        rows = _gds_serialization_rows(evidence, policy)
-        write_diff_gds(rows, temporary, _device_packed=True, _point_scale=1000)
+        _write_packed_diff_gds(lambda: evidence.geometry(evidence.result.gds, packed=True), temporary)
         yield
         temporary.replace(target)
 
@@ -169,7 +197,7 @@ def _coverage_parity(actual_rows, reference_rows):
             continue
         exact_vertices = False
         if (sum(f.twice_area for f in actual) != sum(f.twice_area for f in reference) or
-                not same_orthogonal_filled_coverage((f.points for f in actual), (f.points for f in reference))):
+                not same_filled_coverage((f.points for f in actual), (f.points for f in reference))):
             same_fill = False
     return same_fill, exact_vertices
 
@@ -206,6 +234,7 @@ def _compare_cuda_exact(
     audit_cpu_oracle: bool,
     command: tuple[str, ...],
     start: float,
+    report_only: bool = False,
 ) -> CompareRunResult:
     prefilter = CpuTilePrefilterResult(candidate_tiles=())
     backend = {
@@ -229,30 +258,27 @@ def _compare_cuda_exact(
     layer_reports = ()
     stage = "normalized-input"
     try:
-        ingest = perf_counter()
-        old, new, old_input, new_input, input_timings = _inputs(config)
-        timings.update(input_timings)
-        timings["native_parse_s"] = perf_counter() - ingest
-        selection.update(old_top=old.top_name, new_top=new.top_name)
-        if config.require_top_name_match and old.top_name != new.top_name:
-            raise ValueError("selected top names differ")
-        presence, counts = _layer_summaries(old.buffer, new.buffer)
-        if config.layers != "all" and not config.allow_empty_selected_layer:
-            absent = set(config.layers) - set(presence)
-            if absent:
-                raise ValueError(f"selected layer(s) absent in both inputs: {', '.join(str(x) for x in sorted(absent))}")
-        stage = "cuda-resident-diff"
-        with run_cuda_resident_diff(old.buffer, new.buffer, config.allowed_regions,
-                                    memory_budget_bytes=config.memory_budget_bytes, diff_gds=diff_gds_path is not None) as evidence:
+        with _resident_inputs(config, diff_gds=diff_gds_path is not None) as inputs:
+            evidence, old_input, new_input, counts, ingest = inputs
+            timings["native_parse_s"] = ingest
+            selection.update(old_top=old_input["selected_top"], new_top=new_input["selected_top"])
+            presence = {layer: (old > 0, new > 0) for layer, (old, new) in counts.items()}
+            stage = "cuda-resident-diff"
             backend["gpu_work_performed"] = True
             stages["cuda_resident"] = evidence.stats
+            stats = stages["cuda_resident"]
             stages["coverage_convention"] = (
-                "gdstk-compatible-unsplit" if evidence.stats["swept_layers"] else
-                "integer-orthogonal-filled" if evidence.stats["coverage_tasks"] else "identical-normalized-records"
+                "mixed-checked-cuda" if stats["swept_layers"] and (stats["diagonal_groups"] or stats["orthogonal_groups"]) else
+                "gdstk-compatible-unsplit" if stats["swept_layers"] else
+                "checked-closed-context" if stats["diagonal_groups"] else
+                "integer-orthogonal-filled" if stats["coverage_tasks"] else "identical-normalized-records"
             )
-            timings.update({f"cuda_{key}": value for key, value in evidence.stats.items() if key.endswith("_s")})
-            timings["cuda_release_s"] = evidence.stats["cleanup_s"]
-            exact, policy = _materialize(evidence, config)
+            timings.update({f"cuda_{key}": value for key, value in stats.items() if key.endswith("_s")})
+            timings["cuda_release_s"] = stats["cleanup_s"]
+            stage = "evidence-budget"
+            packed = report_only and not audit_cpu_oracle
+            _admit_python_evidence(evidence, stats, diff_gds_path is not None, packed)
+            exact, policy = _materialize(evidence, config, packed=packed)
             if audit_cpu_oracle:
                 stage = "independent-unsplit-audit"
                 audit_start = perf_counter()
@@ -261,7 +287,7 @@ def _compare_cuda_exact(
                 if not audit["match"]:
                     raise ValueError("independent unsplit GDSTK audit disagrees with CUDA geometry or inventory")
             stage = "evidence-artifacts"
-            with _stage_diff_gds(diff_gds_path, evidence, policy):
+            with _stage_diff_gds(diff_gds_path, evidence):
                 if exact_diff_markdown_path is not None:
                     format_start = perf_counter()
                     written = _write_packed_exact_diff_markdown(
@@ -278,10 +304,12 @@ def _compare_cuda_exact(
             layer_reports = build_layer_reports(exact, policy_result=policy, presence_by_layer=presence, polygon_counts_by_layer=counts)
         stages["engine_status"] = "complete"
         backend.update(gpu_requirement_met=True, gpu_diff_complete=True)
-    except (MemoryError, OSError, ValueError, RuntimeError) as exc:
+    except (MemoryError, OSError, ValueError, RuntimeError, OverflowError) as exc:
         if isinstance(exc, CudaExactDiffError):
             stages["cuda_resident"] = exc.stats
-            backend["gpu_work_performed"] |= bool(exc.stats.get("inventory_s"))
+            backend["gpu_work_performed"] |= bool(exc.stats.get("proof_batches") or exc.stats.get("input_bytes"))
+            if stage == "normalized-input" and exc.stats.get("device_memory", {}).get("allocated_total_bytes"):
+                stage = "cuda-resident-diff"
         reason = str(exc) or type(exc).__name__
         status = CompareStatus.INCOMPLETE_EVIDENCE
         if stage == "independent-unsplit-audit" and isinstance(exc, ValueError) and stages.get("cpu_oracle_audit"):
@@ -304,13 +332,24 @@ def _compare_cuda_exact(
         md.write_text(f"### GDS comparator CUDA exact diff\n\n- Status: `{status.value}`.\n", encoding="utf-8")
         artifacts["markdown"] = str(md)
     timings["total_s"] = perf_counter() - start
+    memory = {}
+    try:
+        from resource import RUSAGE_SELF, getrusage
+    except ImportError:
+        pass
+    else:
+        rss = getrusage(RUSAGE_SELF).ru_maxrss
+        memory = {"host_peak_rss_bytes": rss if sys.platform == "darwin" else rss * 1024,
+                  "host_peak_rss_scope": "process-through-report", "includes_cpu_audit": audit_cpu_oracle}
     report = CompareReport(
         status=status, exact_verification_complete=backend["gpu_diff_complete"], old_input=old_input, new_input=new_input,
         semantics=semantics, selection=selection, backend=backend, prefilter=prefilter.to_json(), exact_fallback=stages,
         layers=layer_reports, allowed_policy=policy.effective_policy,
         unexpected_summary={"expected_area_dbu2": format_twice_area(policy.expected_twice_area),
                             "unexpected_area_dbu2": format_twice_area(policy.unexpected_twice_area)},
-        timings=timings, errors=errors, warnings=errors, artifacts=artifacts, command=command,
+        timings=timings, memory=memory, errors=errors, warnings=errors, artifacts=artifacts, command=command,
         failure_policy=config.failure_policy, **neutral,
     )
+    if report_only:
+        exact, policy = ExactOracleResult(()), replace(policy, layers=())
     return CompareRunResult(status, report, exact, policy, prefilter, (), artifacts, timings)

@@ -56,6 +56,22 @@ struct GeometrySink {
     unsigned point_capacity;
 };
 
+__device__ bool reserve_geometry(GeometrySink sink, unsigned count, unsigned& row, unsigned& first) {
+    first = atomicAdd(&sink.counts->vertices, 0);
+    while (first <= sink.point_capacity && count <= sink.point_capacity - first) {
+        const unsigned previous = atomicCAS(&sink.counts->vertices, first, first + count);
+        if (previous == first) break;
+        first = previous;
+    }
+    row = atomicAdd(&sink.counts->rows, 0);
+    while (row < sink.row_capacity) {
+        const unsigned previous = atomicCAS(&sink.counts->rows, row, row + 1);
+        if (previous == row) break;
+        row = previous;
+    }
+    return row < sink.row_capacity && first <= sink.point_capacity && count <= sink.point_capacity - first;
+}
+
 // Match GDSTK's local-double DBU conversion. Reject coordinates beyond the
 // exact integer range rather than rounding already-normalized DBU inputs.
 template <class T>
@@ -282,17 +298,12 @@ __device__ void emit_path(Workspace& workspace, const Path& contour, Point origi
         return;
     }
     // Saturating reservations prevent a failed task from wrapping shared counts.
-    unsigned first = atomicAdd(&sink.counts->vertices, 0);
-    while (first <= sink.point_capacity && count <= sink.point_capacity - first) {
-        const unsigned previous = atomicCAS(&sink.counts->vertices, first, first + count);
-        if (previous == first) break;
-        first = previous;
-    }
-    unsigned row = atomicAdd(&sink.counts->rows, 1);
-    if (first > sink.point_capacity || count > sink.point_capacity - first || row >= sink.row_capacity) {
+    unsigned first, row;
+    if (!reserve_geometry(sink, count, row, first)) {
         workspace.fail(Status::output_exhausted);
         return;
     }
+    if (!sink.rows) return; // Sizing pass.
     for (unsigned i = 0; i < count; ++i) {
         Point point;
         global_coordinate(contour[i].X, origin.x, point.x);
