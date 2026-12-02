@@ -83,7 +83,7 @@ print(extraction.buffer.polygon_count)
 ```
 
 See the [command guide][commands], [Python API][api], [report guide][reports],
-and [agent instructions][agents].
+[changelog][changelog], and [agent instructions][agents].
 
 ## Development
 
@@ -109,4 +109,5 @@ GPL-3.0-only. See `LICENSE`.
 [backends]: https://github.com/SandboChang/gdsdiff/blob/main/docs/gdsdiff.md#backend-selection
 [api]: https://github.com/SandboChang/gdsdiff/blob/main/docs/api.md
 [reports]: https://github.com/SandboChang/gdsdiff/blob/main/docs/gdsdiff_report.md
+[changelog]: https://github.com/SandboChang/gdsdiff/blob/main/CHANGELOG.md
 [agents]: https://github.com/SandboChang/gdsdiff/blob/main/agents/gdsdiff.md

@@ -1,14 +1,30 @@
 # Changelog
 
-## Unreleased
+## 0.3.0rc1
 
-- Stream strict CUDA input from the hierarchy instead of flattening both
-  layouts. Keep certified diagonal changes local, including closed matched
-  contacts, without replacing strict coverage with a CPU result.
-- Add `--memory-budget-bytes` for strict CUDA comparisons and report planned,
-  allocated, rejected, and peak working memory separately for host and device.
-- Check exact nonorthogonal filled equivalence when a CPU audit uses different
-  fractures or hole bridges.
+Strict CUDA comparisons (`--require-gpu-diff`) now stream the GDS hierarchy
+instead of flattening both layouts in host memory. Previously, ingest could
+use several times the input size in memory, and a sparse diagonal edit could
+trigger a full-layer sweep whose scratch request exceeded available VRAM.
+
+- Check complete polygon inventories by placed vertices and multiplicity.
+  Reuse cell geometry only at verified matching placements, and keep all
+  same-layer contacts needed for coverage, including unchanged polygons.
+  Allowance regions still classify differences after coverage is computed.
+- Compute certified diagonal changes locally on CUDA. When local coverage
+  cannot be certified, retry only the affected layer. A failed or over-budget
+  strict comparison returns exit 2 without a partial diff or CPU fallback.
+- Add `--memory-budget-bytes` and extend strict
+  `CompareConfig.memory_budget_bytes` to cap comparator-owned host and CUDA
+  working allocations separately. Reports distinguish rejected requests from
+  tracked peaks and process RSS.
+- Verify exact filled equivalence in the optional CPU audit when diagonal
+  geometry is represented by different fractures or hole bridges. Source
+  inventory still requires exact vertices and multiplicity.
+
+See the [command guide](docs/gdsdiff.md#backend-selection) and
+[report guide](docs/gdsdiff_report.md#strict-memory). Regular `--require-gpu`,
+CPU, and Metal comparisons keep their existing behavior.
 
 ## 0.2.0
 

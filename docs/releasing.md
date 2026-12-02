@@ -22,8 +22,10 @@ repository or an Actions secret.
 ## Before tagging
 
 - Confirm the version is unused on both package indexes and the intended
-  commit is green in the hosted CPU matrix and packaging jobs. Keep the
-  changelog under that version and verify `uv lock --check`.
+  commit is green in the hosted CPU matrix and packaging jobs. Update
+  `pyproject.toml` and the source fallback in `src/gdsdiff/_version.py`, put
+  the release notes under that version in `CHANGELOG.md`, and verify
+  `uv lock --check`.
 - Build and inspect the wheel and sdist and run strict Twine checks. Test
   the plain wheel outside the checkout with `scripts/installed_smoke.py`,
   with no toolchain in `PATH`. Test the same wheel with the `cuda-audit`
