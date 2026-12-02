@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.3.0rc1
+## 0.3.0
 
 Strict CUDA comparisons (`--require-gpu-diff`) now stream the GDS hierarchy
 instead of flattening both layouts in host memory. Previously, ingest could
