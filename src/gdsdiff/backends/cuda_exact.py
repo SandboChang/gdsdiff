@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING
 
 import numpy as np
 
+from .._host_memory import available_host_bytes
 from ..native_cache import content_addressed_library_path, ensure_cached_native_library
 from .cuda_ctypes import CudaCtypesUnavailable, _cuda_build_key, _source_path
 
@@ -254,39 +255,8 @@ def _allowances(allowed_regions, indices):
     return (_Allowance * len(masks))(*masks)
 
 
-def _available_host_bytes() -> int:
-    candidates = []
-    try:
-        available = os.sysconf("SC_AVPHYS_PAGES") * os.sysconf("SC_PAGE_SIZE")
-    except (AttributeError, OSError, ValueError):
-        pass
-    else:
-        if available >= 0:
-            candidates.append(available)
-    if os.path.isfile("/proc/self/cgroup"):
-        try:
-            data = Path("/proc/self/cgroup").read_text()
-            path = next((line.split(":", 2)[-1] for line in data.splitlines() if line.startswith("0::")), None)
-            if path is not None:
-                root = Path("/sys/fs/cgroup")
-                bound = root / path.lstrip("/")
-                while bound == root or root in bound.parents:
-                    limit_file = bound / "memory.max"
-                    if limit_file.exists():
-                        limit = limit_file.read_text().strip()
-                        if limit != "max":
-                            remaining = int(limit) - int((bound / "memory.current").read_text())
-                            candidates.append(max(0, remaining))
-                    if bound == root:
-                        break
-                    bound = bound.parent
-        except (OSError, ValueError):
-            pass
-    return min(candidates, default=0)
-
-
 def _host_work_limit(requested: int | None) -> int:
-    free = _available_host_bytes()
+    free = available_host_bytes()
     if not free:
         raise CudaExactDiffError("No bounded host allocation limit is available", {})
     usable = free - free // 8

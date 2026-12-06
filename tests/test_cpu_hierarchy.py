@@ -212,8 +212,7 @@ def test_normal_cpu_fallback_skips_a_million_placements_without_native_tools(tmp
     stats = report["exact_fallback"]["cpu_hierarchy"]
     assert stats["skipped_records"] == 2_000_000 and stats["residual_visits"] == 1
     assert stats["changed_records"] == 1 and stats["context_records"] == 3
-    if os.name == "posix":
-        assert stats["worker"]["host_peak_rss_bytes"] < 128 << 20
+    assert 0 < stats["worker"]["host_peak_rss_bytes"] < 128 << 20
     assert report["old_input"]["polygon_count"] == 1_000_000
     assert report["layers"][0]["new_minus_old_area_dbu2"] == "29"
 
@@ -265,7 +264,7 @@ def test_gpu_vram_failure_releases_buffers_before_starting_cpu_stream(tmp_path, 
     monkeypatch.setattr(cuda_ctypes, "release_cuda_device_memory", lambda: events.append("release"))
     monkeypatch.setattr(api, "run_cpu_recovery", in_process)
     result = compare_gds_files(CompareConfig(*paths, backend="cuda", evidence_engine="gpu-polygon", require_gpu=required))
-    assert events == (["oom", "release", "cpu"] if os.name == "posix" else ["oom", "release"])
+    assert events == ["oom", "release", "cpu"]
     assert result.exit_code == (2 if required else 1)
     assert result.report.exact_verification_complete and not result.report.backend["gpu_work_performed"]
     assert result.report.exact_fallback["cpu_hierarchy"]["used"]

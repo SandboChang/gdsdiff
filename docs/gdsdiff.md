@@ -129,8 +129,10 @@ from filled coverage agreement. When paths differ, it checks winding using
 integer orthogonal or exact rational slabs, not just area. The opt-in CPU audit
 runs in its own bounded process after CUDA cleanup. An unqualified version,
 mismatch, or resource rejection returns exit 2 without replacing CUDA evidence.
-The audit worker's address-space limit is at most 2 GiB on supported platforms,
-separate from `--memory-budget-bytes` and the CUDA process's own RSS.
+The audit worker's memory limit is at most 2 GiB, separate from
+`--memory-budget-bytes` and the CUDA process's own RSS. Recovery uses a
+process address-space limit on Linux and macOS and a per-process commit limit
+on Windows. The comparison fails closed if the limit cannot be applied.
 
 The general exact CPU reference uses the layer-at-a-time path for large
 layouts. Its limit handles both input and Boolean work; large, indivisible

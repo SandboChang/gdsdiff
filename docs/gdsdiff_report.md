@@ -44,7 +44,8 @@ occurrences, while `residual_visits` counts actual record materializations in
 the exact disk-backed proof, which can keep zero-pitch repetitions symbolic.
 `changed_records` is the complete inventory delta, and `context_records` and
 `context_vertices` describe the geometry retained for coverage. `worker`
-contains the enforced address-space limit and the measured RSS when available;
+contains the enforced `address_space_limit_bytes` on Linux/macOS or
+`commit_limit_bytes` on Windows, and measured RSS when available;
 `index_accounted_bytes` is a working allocation estimate, not an RSS reading.
 If the path is declined, check `decline_reason` and the final engine. A failed
 GPU attempt may have an earlier, separate RAM peak before CPU fallback begins.
@@ -84,7 +85,7 @@ failures get exit 2 and no exact geometry artifact references.
   replay job when one was selected. Scope bounds are integer DBU.
 - `memory.host_peak_rss_bytes` is process RSS through report creation where
   supported, including fixed runtime costs and earlier work in the same
-  process. A separate audit worker's address-space cap and observed RSS are
+  process. A separate audit worker's memory limit and observed RSS are
   in `memory.cpu_audit_worker`. For RSS through exit use a fresh CLI process
   and capture the no-GDS runtime separately. Fixed driver and sampled board usage are not part
   of the comparator-owned CUDA allocation peak.

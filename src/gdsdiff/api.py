@@ -3330,10 +3330,7 @@ def _run_normal_cpu_verification(config, *, large_input=False, isolate_oracle=Fa
         try:
             from ._cpu_hierarchy import _try_cpu_hierarchy
 
-            reference, decline = (
-                run_cpu_recovery(_try_cpu_hierarchy, config, worker_memory=stream_memory)
-                if os.name == "posix" else _try_cpu_hierarchy(config)
-            )
+            reference, decline = run_cpu_recovery(_try_cpu_hierarchy, config, worker_memory=stream_memory)
         except (ImportError, RecoveryResourceError) as exc:
             reference, decline = None, str(exc)
         hierarchy = {"used": reference is not None, "worker": stream_memory}
@@ -3351,18 +3348,15 @@ def _run_normal_cpu_verification(config, *, large_input=False, isolate_oracle=Fa
 
     return (
         run_cpu_recovery(_run_full_exact_verification, config, worker_memory=worker_memory, **options)
-        if isolate_oracle and os.name == "posix" else _run_full_exact_verification(config, **options)
+        if isolate_oracle else _run_full_exact_verification(config, **options)
     )
 
 
 def _run_layered_exact_verification(config, exact_backend, *, include_inventory, worker_memory=None):
     worker = {}
-    if os.name == "posix":
-        reference = run_cpu_recovery(
-            _run_file_cpu_reference, config, include_inventory=include_inventory, worker_memory=worker,
-        )
-    else:
-        reference = _run_file_cpu_reference(config, include_inventory=include_inventory)
+    reference = run_cpu_recovery(
+        _run_file_cpu_reference, config, include_inventory=include_inventory, worker_memory=worker,
+    )
     if worker_memory is not None:
         worker_memory.update(worker)
     return _verification_from_reference(config, exact_backend | {"reference_scope": reference.scope, "reference_worker": worker},

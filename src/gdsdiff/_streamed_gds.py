@@ -54,7 +54,10 @@ class _File:
         return data[at:at + size]
 
     def unchanged(self):
-        if self.stamp != _state(os.fstat(self.stream.fileno())) or self.stamp != _state(self.path.stat()):
+        # Windows can report a different file identity for stat(path) and fstat(fd).
+        with self.path.open("rb", buffering=0) as current:
+            on_path = _state(os.fstat(current.fileno()))
+        if self.stamp != on_path or self.stamp != _state(os.fstat(self.stream.fileno())):
             raise ValueError("GDS input changed during the streamed CPU comparison")
 
 
