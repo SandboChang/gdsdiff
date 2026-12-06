@@ -11,10 +11,10 @@ from .exact import (
     UnsupportedExactComponent,
     _compare_rect_or_rect_set_task,
     _fragment_from_rect,
+    _recover_exact_layer_task,
     _task_rect_pair,
     _task_rect_sets,
 )
-from ..exact_oracle import _exact_layer_diff_task
 
 
 class MetalExactUnavailable(RuntimeError):
@@ -73,7 +73,7 @@ class MetalManhattanRectExactComponentBackend:
                         metal_rect_set_tasks=metal_rect_set,
                     )
                     raise
-                diffs[index] = _exact_layer_diff_task(task)
+                diffs[index] = _recover_exact_layer_task(task)
                 fallback += 1
                 continue
             if old_rect is not None and old_rect == new_rect:
@@ -102,7 +102,7 @@ class MetalManhattanRectExactComponentBackend:
                                 metal_rect_set_tasks=metal_rect_set,
                             )
                             raise
-                        diffs[index] = _exact_layer_diff_task(task)
+                        diffs[index] = _recover_exact_layer_task(task)
                         fallback += 1
             else:
                 old_rects_array = np.zeros((len(metal_set_items), max_rects, 4), dtype=np.int64)
@@ -152,7 +152,7 @@ class MetalManhattanRectExactComponentBackend:
                                     metal_rect_set_tasks=metal_rect_set,
                                 )
                                 raise
-                            diffs[index] = _exact_layer_diff_task(task)
+                            diffs[index] = _recover_exact_layer_task(task)
                             fallback += 1
                 else:
                     for row, (index, task, _old_rects, _new_rects) in enumerate(metal_set_items):

@@ -12,7 +12,7 @@ import numpy as np
 import pytest
 
 from gdsdiff import CompareConfig, ExactOracleResult, LayerSpec, compare_gds_files, extract_gds_polygons
-from gdsdiff import api, exact_oracle
+from gdsdiff import api, exact_oracle, sparse_coverage
 from gdsdiff._boolean_evidence import _BooleanEvidenceError, _checked_gdstk_boolean, _collect_boolean_diagnostics
 from gdsdiff.backends import cuda_ctypes
 from gdsdiff.backends.cuda_ctypes import CudaPolygonRecordDelta
@@ -155,6 +155,12 @@ def test_native_unrecoverable_hole_link_is_visible_and_has_no_partial_artifacts(
 def test_disagreeing_retries_are_visible_even_when_independent_cpu_completes(tmp_path, monkeypatch, capfd):
     inputs = _write_pair(tmp_path / "inputs", SIMPLE)
     _mock_nested_cuda(monkeypatch, inputs)
+
+    def in_process(target, *args, limit=None, worker_memory=None, **kwargs):
+        return target(*args, **kwargs)
+
+    monkeypatch.setattr(api, "run_cpu_recovery", in_process)
+    monkeypatch.setattr(sparse_coverage, "run_cpu_recovery", in_process)
     cpu, gpu = tmp_path / "cpu", tmp_path / "gpu"
     assert main([*map(str, inputs), "--backend", "cpu", "--output-dir", str(cpu)]) == 1
 
@@ -210,11 +216,14 @@ def test_window_warning_discards_entire_layer_and_checks_full_replacement(tmp_pa
 
 
 def test_window_and_full_layer_failure_leave_no_exact_result(tmp_path, monkeypatch):
+    from gdsdiff import _recovery_worker
+
     inputs = _write_pair(tmp_path / "inputs", SIMPLE)
     windows = (CandidateWindow(LAYER, (0, 0, 20, 20), (-1, -1, 21, 21), 1, 1, 2, "test"),)
     monkeypatch.setattr(api, "build_candidate_windows", lambda *args: windows)
     monkeypatch.setattr(api, "_run_tile_prefilter", lambda backend, *args: api.run_cpu_tile_prefilter(*args))
     monkeypatch.setattr(gdstk, "boolean", _failure)
+    monkeypatch.setattr(_recovery_worker, "run_cpu_recovery", lambda target, *args, **kwargs: target(*args, **kwargs))
 
     result = compare_gds_files(CompareConfig(*inputs, backend="cpu"), exact_diff_markdown_path=tmp_path / "failed.md")
     assert result.exit_code == 2

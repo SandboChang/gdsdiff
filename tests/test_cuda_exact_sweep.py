@@ -245,6 +245,58 @@ def test_cuda_unsplit_includes_distant_scanbeam_events():
         assert Counter((d, _canonical_inventory_points(f.points)) for _, d, f in result.geometry(result.result.coverage)) == expected
 
 
+@pytest.mark.parametrize("copies", (2048, 8192))
+def test_cuda_replays_fractional_crossing_without_sweeping_unrelated_bands(copies):
+    old = (((4, 6), (12, 8), (8, 13)),)
+    new = (((6, 4), (13, 2), (10, 12)),)
+    # This rectangle changes scanbeam rounding although it does not contact
+    # the triangles. The later, Y-separated unchanged band must not inflate
+    # the size of the recovery task.
+    distant = (_rect(100, 9, 120, 10),)
+    unchanged = tuple(_rect(i * 10, 100, i * 10 + 4, 105) for i in range(copies))
+    a, b = (_buffer(polys + distant + unchanged) for polys in (old, new))
+    reference = _run_unsplit_checked_oracle(a, b).layers[0]
+    expected = _directional_vertices(reference.old_minus_new, reference.new_minus_old)
+    budget = 6 << 20
+    with run_cuda_resident_diff(a, b, memory_budget_bytes=budget, total_budget=True) as result:
+        stats = result.stats
+        assert stats["replay_bands"] == 2
+        assert stats["replay_largest_vertices"] == 14
+        assert stats["replay_largest_workspace"] < 10_000
+        assert stats["device_memory"]["peak_live_bytes"] <= budget
+        assert stats["device_memory"]["live_bytes"] == stats["cleanup_status"] == 0
+        assert Counter((d, _canonical_inventory_points(f.points))
+                       for _, d, f in result.geometry(result.result.coverage)) == expected
+
+
+def test_cuda_retains_certified_groups_outside_replayed_band():
+    old = (((4, 6), (12, 8), (8, 13)), _rect(2, 80, 22, 88))
+    new = (((6, 4), (13, 2), (10, 12)), _rect(2, 80, 19, 88))
+    reference = _run_unsplit_checked_oracle(_buffer(old), _buffer(new)).layers[0]
+    with run_cuda_resident_diff(_with_unchanged_layer(old), _with_unchanged_layer(new)) as result:
+        stats = result.stats
+        assert stats["sparse_fractional_groups"] == stats["orthogonal_groups"] == stats["replay_bands"] == 1
+        assert stats["replay_largest_vertices"] == 6
+        rows = tuple(result.geometry(result.result.coverage))
+        assert same_filled_coverage((f.points for _, d, f in rows if d == 0), (f.points for f in reference.old_minus_new))
+        assert same_filled_coverage((f.points for _, d, f in rows if d == 1), (f.points for f in reference.new_minus_old))
+
+
+def test_cuda_parallel_replay_preserves_shared_scanbeams_and_tied_crossings():
+    old = ((4, 6), (12, 8), (8, 13))
+    new = ((6, 4), (13, 2), (10, 12))
+    distant = tuple(_rect(1000 + 12 * i, 9, 1005 + 12 * i, 10) for i in range(540))
+    a, b = (_buffer(tuple(tuple((x + 40 * i, y) for x, y in poly) for i in range(20)) + distant)
+            for poly in (old, new))
+    ref = _run_unsplit_checked_oracle(a, b).layers[0]
+    wanted = _directional_vertices(ref.old_minus_new, ref.new_minus_old)
+    with run_cuda_resident_diff(a, b, memory_budget_bytes=8 << 20, total_budget=True) as result:
+        got = Counter((d, _canonical_inventory_points(f.points))
+                      for _, d, f in result.geometry(result.result.coverage))
+        assert result.stats["replay_bands"] == 1
+        assert got == wanted
+
+
 @pytest.mark.parametrize("reverse", (False, True))
 def test_cuda_keeps_one_sided_diagonal_fractures_local(reverse):
     shapes = (

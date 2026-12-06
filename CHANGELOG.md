@@ -1,5 +1,26 @@
 # Changelog
 
+## 0.4.0
+
+- Compare large sparse layouts on CPU without flattening matching cells and
+  arrays. The hierarchy-first path verifies full polygon vertices and
+  multiplicities, then computes coverage with all touching same-layer
+  geometry. It runs on CPU-only machines and after a non-strict GPU failure,
+  including when a comparison does not fit in VRAM. Inputs that cannot use
+  this proof fall back to the checked GDSTK reference.
+- Reduce host memory for large GDSTK comparisons and the independent CPU audit
+  by reading one layer at a time, packing vertices in batches, and bounding
+  recovery workers where supported. The opt-in GPU audit still rereads the
+  original files after device cleanup; it does not reuse the production CPU
+  proof.
+- When a strict CUDA local coverage proof is declined, replay the affected
+  sweep in bounded batches where the geometry permits, without cropping
+  polygons or changing the full-layer rounding convention. Strict mode still
+  never substitutes CPU evidence.
+- Report CPU hierarchy reuse, worker memory, and CUDA replay diagnostics.
+  Existing exit codes and the distinction between coverage and source
+  inventory are unchanged.
+
 ## 0.3.0
 
 Strict CUDA comparisons (`--require-gpu-diff`) now stream the GDS hierarchy

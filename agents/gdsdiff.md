@@ -35,17 +35,28 @@
   evidence. Check `status`, exactness, `backend.gpu_work_performed`,
   `backend.gpu_requirement_met`, and `exact_fallback.failures`. If the GPU
   attempt fails, report it even when the exact CPU evidence is usable.
+- The normal CPU path is also the fallback on non-strict GPU resource failure.
+  For a large layout, look for `exact_fallback.cpu_hierarchy.used` and check
+  `skipped_records`, `residual_records`, `context_records`, and `worker`. A
+  declined streamed proof can still be followed by exact GDSTK evidence. Do
+  not use the production hierarchy result as an independent GPU audit.
 - For a fully GPU-computed diff, pass `--backend cuda --require-gpu-diff`.
   Check `backend.gpu_diff_complete`, exactness, and
   `exact_fallback.cuda_resident`. This path cannot fall back to a CPU diff.
   Check `swept_layers`, the orthogonal and diagonal group counts, and
-  `sparse_decline` before inferring the coverage scope. Use
+  `sparse_decline` before inferring the coverage scope. If CUDA replays a
+  declined proof, check band counts, the largest arena, and `replay_failure`
+  separately from actual peaks. Y-separated replay keeps the source order
+  and full-layer rounding convention; do not replace it with cropped input.
+  Use
   `--memory-budget-bytes` for a strict working-allocation limit. A rejected
   request is not an observed peak; distinguish the host/device ledgers from
   fresh-process RSS and fixed CUDA runtime usage.
-  Its optional `--audit-cpu-oracle` uses independent input normalization and
-  the unsplit checked GDSTK sweep after GPU cleanup. The audited versions are
-  1.0.1 and 1.0.2; the `cuda-audit` install extra selects 1.0.2. Check exact filled
+  Its optional `--audit-cpu-oracle` rereads and packs one layer at a time after
+  GPU cleanup. It uses the checked unsplit GDSTK sweep where needed and skips
+  unchanged records or separates work only with an independent exact proof.
+  Check `cpu_oracle_audit.reference_scope` and the separate worker RSS. The
+  audited versions are 1.0.1 and 1.0.2; the `cuda-audit` extra selects 1.0.2. Check exact filled
   coverage and allowance parity separately from vertex representation; source
   inventory still requires complete vertex and multiplicity agreement. An
   audit mismatch invalidates the strict result instead of substituting CPU
@@ -150,5 +161,8 @@
   CUDA/`gdstk` route performs real GPU record comparison but computes
   coverage on CPU. Use the [report timing guide](../docs/gdsdiff_report.md#read-timings)
   to avoid double-counting transfers or summing overlapping per-input stages.
+- For a memory regression, measure fresh CLI processes, including CPU workers.
+  Exercise the audit and CPU fallback separately from device-only execution;
+  a native allocation ledger cannot explain all host RSS.
 - Keep independent audit time and one-time backend preparation out of
   steady-state performance claims unless intentionally measuring them.

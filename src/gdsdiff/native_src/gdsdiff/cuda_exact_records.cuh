@@ -105,7 +105,7 @@ __device__ bool contact(Box a, Box b) {
     return a.x0 <= b.x1 && b.x0 <= a.x1 && a.y0 <= b.y1 && b.y0 <= a.y1;
 }
 
-__device__ Box box_union(Box a, Box b) {
+__host__ __device__ Box box_union(Box a, Box b) {
     return {min(a.x0, b.x0), min(a.y0, b.y0), max(a.x1, b.x1), max(a.y1, b.y1)};
 }
 

@@ -28,8 +28,10 @@ repository or an Actions secret.
   `uv lock --check`.
 - Build and inspect the wheel and sdist and run strict Twine checks. Test
   the plain wheel outside the checkout with `scripts/installed_smoke.py`,
-  with no toolchain in `PATH`. Test the same wheel with the `cuda-audit`
-  extra and `--cpu-audit` to exercise the independent oracle without CUDA.
+  with no toolchain in `PATH`. This includes a sparse edit in a million-instance
+  array to verify that the installed CPU hierarchy path is used. Test the same
+  wheel with the `cuda-audit` extra and `--cpu-audit` to exercise the independent
+  oracle without CUDA.
 - On an NVIDIA host with a CUDA toolchain, run the smoke script from a clean
   install of the wheel with the `cuda-audit` extra. Build the optional CUDA
   backend and require the device during the smoke test:

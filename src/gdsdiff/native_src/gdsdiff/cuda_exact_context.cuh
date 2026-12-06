@@ -165,31 +165,33 @@ __global__ void record_box_union_inputs(const Record* records, const unsigned* d
     }
 }
 
-__global__ void count_context(BoxTree index, const SpatialRef* groups, unsigned count, SpatialRef* bounds,
-                              std::uint64_t* sizes) {
+__global__ void expand_context(BoxTree index, SpatialRef* groups, unsigned count, SpatialRef* bounds) {
     const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= count) return;
     const auto group = groups[i];
-    unsigned matches = 0;
     auto box = group.box;
     index.query(group.box, group.layer, [&] __device__ (SpatialRef hit) {
-        ++matches;
         box = box_union(box, hit.box);
     });
-    sizes[i + 1] = matches;
+    groups[i].id = i;
     bounds[i] = {box, group.layer, i};
 }
 
-__global__ void pack_context(BoxTree index, const SpatialRef* groups, unsigned group_count, unsigned* parents,
-                             const std::uint64_t* offsets, std::uint64_t* members) {
+__global__ void pack_context(BoxTree seeds, const Record* records, unsigned count, unsigned* parents,
+                             std::uint64_t* members, unsigned* invalid) {
     const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= group_count) return;
-    const auto group = groups[i];
-    const auto prefix = std::uint64_t(root_of(parents, i)) << 32;
-    auto offset = offsets[i];
-    index.query(group.box, group.layer, [&] __device__ (SpatialRef hit) {
-        members[offset++] = prefix | hit.id;
-    });
+    if (i >= count) return;
+    const auto& record = records[i];
+    unsigned group = UINT_MAX;
+    if (record.path.count >= 3) {
+        seeds.query(record.box, record.layer, [&] __device__ (SpatialRef hit) {
+            const auto root = root_of(parents, hit.id);
+            // Touching the same record makes the expanded boxes touch.
+            if (group != UINT_MAX && group != root) atomicExch(invalid, 1u);
+            group = root;
+        });
+    }
+    members[i] = group == UINT_MAX ? UINT64_MAX : (std::uint64_t(group) << 32) | i;
 }
 
 }  // namespace gdsdiff::cuda_exact

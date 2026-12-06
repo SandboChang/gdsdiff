@@ -1,4 +1,5 @@
 import json
+import os
 from datetime import datetime, timezone
 from math import pi
 
@@ -86,6 +87,14 @@ def require_cuda():
         pytest.skip("CUDA exact backend unavailable")
 
 
+@pytest.fixture
+def in_process_cuda_audit(monkeypatch):
+    from gdsdiff import cuda_diff
+
+    monkeypatch.setattr(cuda_diff, "run_cpu_recovery",
+                        lambda target, *args, limit=None, worker_memory=None, **kwargs: target(*args, **kwargs))
+
+
 def test_cuda_exact_compares_general_polygons_without_cpu_boolean(require_cuda, tmp_path, monkeypatch):
     from gdsdiff import api
 
@@ -107,7 +116,9 @@ def test_cuda_exact_compares_general_polygons_without_cpu_boolean(require_cuda, 
     assert audit["match"] and audit["engine"] == f"gdstk-{gdstk.__version__}-unsplit-checked"
 
 
-def test_cuda_audit_fails_closed_on_unqualified_gdstk_without_affecting_no_audit(require_cuda, tmp_path, monkeypatch):
+def test_cuda_audit_fails_closed_on_unqualified_gdstk_without_affecting_no_audit(
+    require_cuda, tmp_path, monkeypatch, in_process_cuda_audit,
+):
     paths = _files(tmp_path, [((0, 0), (7, 0), (0, 5))], [])
     monkeypatch.setattr(gdstk, "__version__", "1.0.3")
     out = tmp_path / "audit"
@@ -154,15 +165,17 @@ def test_cuda_bounds_the_stream_and_fails_before_reserving_oversized_memory(requ
 
 
 def test_cuda_rejects_an_indivisible_sweep_before_large_allocation(require_cuda, tmp_path):
-    shapes = [((i * 15, 0), (i * 15 + 12, 3), (i * 15 + 2, 10)) for i in range(340)]
+    shapes = [((i, 0), (i + 40, 3), (i + 20, 40)) for i in range(340)]
     paths = _files(tmp_path, shapes, [])
     out = tmp_path / "limited"
     assert _run(paths, out, "--memory-budget-bytes", str(256 << 10)) == 2
     report = _read_report(out)
     stats = report["exact_fallback"]["cuda_resident"]
     memory = stats["device_memory"]
-    assert memory["planned_peak_bytes"] > memory["limit_bytes"] >= memory["peak_live_bytes"]
-    assert memory["rejected_bytes"] > 700_000
+    assert memory["limit_bytes"] >= memory["peak_live_bytes"]
+    scope = stats["replay_failure"]
+    assert scope["vertices"] == 3 * len(shapes) and scope["records"] == len(shapes)
+    assert scope["layer"] == 7 and scope["datatype"] == 3
     assert memory["live_bytes"] == stats["cleanup_status"] == 0
     assert not report["exact_verification_complete"]
     assert not (out / "diff_vertices.jsonl").exists()
@@ -210,6 +223,14 @@ def test_cuda_streams_a_sparse_edit_over_a_large_symbolic_array(require_cuda, tm
     assert report["old_input"]["polygon_count"] == 1000000
     assert report["inventory_delta_count"] == stats["paired_shapes"] == stats["diagonal_groups"] == 1
     assert stats["context_records"] == 1 and stats["swept_layers"] == 0
+    if os.name == "posix":
+        out = tmp_path / "audit"
+        assert _run((p, q), out, "--audit-cpu-oracle", "--memory-budget-bytes", str(2 << 20)) == 1
+        audited = _read_report(out)
+        summary = audited["exact_fallback"]["cpu_oracle_audit"]
+        assert summary["match"] and summary["reference_scope"]["winding_certified_layers"] == 1
+        assert audited["memory"]["cpu_audit_worker"]["host_peak_rss_bytes"] < 1536 << 20
+        assert (out / "diff_vertices.jsonl").read_bytes() == (tmp_path / "proof" / "diff_vertices.jsonl").read_bytes()
 
 
 def test_cuda_compatible_path_normalization_keeps_inventory_and_fill(require_cuda, tmp_path):
@@ -228,7 +249,7 @@ def test_cuda_compatible_path_normalization_keeps_inventory_and_fill(require_cud
     assert report["exact_fallback"]["cpu_oracle_audit"]["match"]
 
 
-def test_cuda_exact_does_not_publish_an_audit_mismatch(require_cuda, tmp_path, monkeypatch):
+def test_cuda_exact_does_not_publish_an_audit_mismatch(require_cuda, tmp_path, monkeypatch, in_process_cuda_audit):
     from gdsdiff import cuda_diff
 
     paths = _files(tmp_path, [((0, 0), (7, 0), (0, 5))], [])
@@ -250,7 +271,9 @@ def test_cuda_exact_does_not_publish_an_audit_mismatch(require_cuda, tmp_path, m
 
 
 @pytest.mark.parametrize("shift", (0, 1))
-def test_cuda_exact_audit_distinguishes_path_partition_from_changed_coverage(require_cuda, tmp_path, monkeypatch, shift):
+def test_cuda_exact_audit_distinguishes_path_partition_from_changed_coverage(
+    require_cuda, tmp_path, monkeypatch, shift, in_process_cuda_audit,
+):
     from gdsdiff import cuda_diff
     from gdsdiff.config import LayerSpec
     from gdsdiff.exact_oracle import DiffFragment, ExactOracleResult, LayerExactDiff

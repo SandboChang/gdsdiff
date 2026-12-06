@@ -8,6 +8,8 @@ from typing import Callable
 import numpy as np
 
 from ._boolean_evidence import _BooleanEvidenceError, _checked_gdstk_boolean, _record_boolean_failure
+from ._recovery_worker import run_cpu_recovery
+from .canonicalize import _canonical_valid_points
 from .config import LayerSpec
 from .geometry import PolygonBuffer, polygon_bbox, polygon_twice_area
 from .grid import snap_to_grid
@@ -18,6 +20,7 @@ _WORKER_NEW_BY_LAYER = None
 _WORKER_PRECISION = 1.0
 _WORKER_BUFFER = None
 _ALIGNED_SPARSE_MAX_CHANGED = 4096
+_ALIGNED_SPARSE_MAX_CONTEXT_VERTICES = 1_000_000
 _CUDA_AUDIT_GDSTK_VERSIONS = ("1.0.1", "1.0.2")
 
 
@@ -71,8 +74,7 @@ class ExactLayerTask:
     partition: str = "layer"
 
 
-def _run_unsplit_checked_oracle(old: PolygonBuffer, new: PolygonBuffer) -> ExactOracleResult:
-    """Independent reference for CUDA: no stripes, windows, or source reduction."""
+def _require_qualified_gdstk() -> None:
     import gdstk
 
     if gdstk.__version__ not in _CUDA_AUDIT_GDSTK_VERSIONS:
@@ -81,6 +83,17 @@ def _run_unsplit_checked_oracle(old: PolygonBuffer, new: PolygonBuffer) -> Exact
             f"CUDA exact audit does not support GDSTK {gdstk.__version__}; "
             f"use GDSTK {supported} or install 'gdsdiff[cuda-audit]'"
         )
+
+
+def _run_unsplit_checked_oracle(old: PolygonBuffer, new: PolygonBuffer) -> ExactOracleResult:
+    """Independent reference sweep: no stripes, windows, or source reduction."""
+    _require_qualified_gdstk()
+    return _run_checked_layer_sweeps(old, new, stage="unsplit-audit")
+
+
+def _run_checked_layer_sweeps(old: PolygonBuffer, new: PolygonBuffer, *, stage: str = "full-oracle") -> ExactOracleResult:
+    import gdstk
+
     old_indices = {layer: np.flatnonzero(old.layer_ids == index) for layer, index in old.layer_table.index_by_layer.items()}
     new_indices = {layer: np.flatnonzero(new.layer_ids == index) for layer, index in new.layer_table.index_by_layer.items()}
     diffs = []
@@ -97,7 +110,7 @@ def _run_unsplit_checked_oracle(old: PolygonBuffer, new: PolygonBuffer) -> Exact
             ]
 
         a, b = (polygons(buffer, ids) for buffer, ids in zip((old, new), indices))
-        options = {"precision": 1.0, "stage": "unsplit-audit", "layer": layer}
+        options = {"precision": 1.0, "stage": stage, "layer": layer}
         left = _fragments_from_gdstk(_checked_gdstk_boolean(a, b, "not", **options), origin)
         right = _fragments_from_gdstk(_checked_gdstk_boolean(b, a, "not", **options), origin)
         left, right = _cancel_symmetric_direction_fragments(left, right)
@@ -195,7 +208,7 @@ def _resolve_worker_count(workers: int | None, layer_count: int) -> int:
 
 
 def _run_aligned_sparse_exact_oracle(
-    old: PolygonBuffer, new: PolygonBuffer, *, reject_flagged_context: bool = False,
+    old: PolygonBuffer, new: PolygonBuffer, *, reject_flagged_context: bool = False, isolate_booleans: bool = False,
 ) -> ExactOracleResult | None:
     """Compare index-aligned buffers without visiting geometry outside the delta and its context."""
     if (
@@ -204,21 +217,29 @@ def _run_aligned_sparse_exact_oracle(
         or np.any(old.polygon_offsets[1:] <= old.polygon_offsets[:-1])
     ):
         return None
-    vertex_changes = old.vertices_xy[:, 0] != new.vertices_xy[:, 0]
-    vertex_changes |= old.vertices_xy[:, 1] != new.vertices_xy[:, 1]
-    changed = np.logical_or.reduceat(vertex_changes, old.polygon_offsets[:-1].astype(np.intp))
-    del vertex_changes
-    if np.count_nonzero(changed) > _ALIGNED_SPARSE_MAX_CHANGED:
-        return None
+    changed = np.empty(old.polygon_count, dtype=bool)
+    offsets = old.polygon_offsets
+    count = 0
+    for first in range(0, old.polygon_count, 16384):
+        stop = min(first + 16384, old.polygon_count)
+        start, end = int(offsets[first]), int(offsets[stop])
+        a, b = old.vertices_xy[start:end], new.vertices_xy[start:end]
+        vertex_changes = a[:, 0] != b[:, 0]
+        vertex_changes |= a[:, 1] != b[:, 1]
+        local = changed[first:stop]
+        local[:] = np.logical_or.reduceat(vertex_changes, offsets[first:stop].astype(np.intp) - start)
+        count += np.count_nonzero(local)
+        if count > _ALIGNED_SPARSE_MAX_CHANGED:
+            return None
 
     # Both sides contain the same off-delta polygons. They can only mask
     # a difference inside a changed polygon, so keep all same-layer context
     # whose bbox has closed contact with either side's changed geometry.
     changed_layers = set(old.layer_ids[changed].tolist())
-    diffs = []
+    tasks = []
+    context_vertices = 0
     for layer_id, layer in enumerate(old.layer_table.layers):
         if layer_id not in changed_layers:
-            diffs.append(LayerExactDiff(layer))
             continue
         layer_indices = np.flatnonzero(old.layer_ids == layer_id)
         keep = changed[layer_indices]
@@ -232,16 +253,24 @@ def _run_aligned_sparse_exact_oracle(
         indices = layer_indices[keep]
         if len(indices) > 20_000:
             return None
+        context_vertices += 2 * int((offsets[indices + 1] - offsets[indices]).sum())
+        if context_vertices > _ALIGNED_SPARSE_MAX_CONTEXT_VERTICES:
+            return None
         if reject_flagged_context and (old.flags[indices].any() or new.flags[indices].any()):
             return None
 
         def points(buffer: PolygonBuffer) -> tuple[tuple[tuple[int, int], ...], ...]:
             return tuple(tuple((int(x), int(y)) for x, y in buffer.polygon_vertices(index)) for index in indices)
 
-        diffs.append(
-            _exact_layer_diff_task(ExactLayerTask(layer, 1.0, points(old), points(new)), stage="aligned-sparse-coverage")
-        )
-    return ExactOracleResult(tuple(sorted(diffs, key=lambda diff: diff.layer)))
+        tasks.append(ExactLayerTask(layer, 1.0, points(old), points(new)))
+    if isolate_booleans and tasks:
+        return run_cpu_recovery(_compare_aligned_context, tuple(tasks), old.layer_table.layers)
+    return _compare_aligned_context(tasks, old.layer_table.layers)
+
+
+def _compare_aligned_context(tasks, layers):
+    diffs = {task.layer: _exact_layer_diff_task(task, stage="aligned-sparse-coverage") for task in tasks}
+    return ExactOracleResult(tuple(diffs.get(layer, LayerExactDiff(layer)) for layer in sorted(layers)))
 
 
 def _record_layouts_match(old: PolygonBuffer, new: PolygonBuffer) -> bool:
@@ -437,14 +466,7 @@ def _is_identical_component_source_set(
 
 
 def _canonical_polygon_key(points: tuple[tuple[int, int], ...]) -> tuple[tuple[int, int], ...]:
-    cleaned = _clean_polygon_points(points)
-    if len(cleaned) < 2:
-        return cleaned
-    candidates = []
-    for sequence in (cleaned, tuple(reversed(cleaned))):
-        for index in range(len(sequence)):
-            candidates.append(sequence[index:] + sequence[:index])
-    return min(candidates)
+    return _canonical_valid_points(_clean_polygon_points(points))
 
 
 def _clean_polygon_points(points: tuple[tuple[int, int], ...]) -> tuple[tuple[int, int], ...]:

@@ -30,7 +30,12 @@ struct Workspace {
     template <class T>
     __device__ T* allocate(size_t count = 1) {
         if (!ok()) return nullptr;
-        const auto first = (used + alignof(T) - 1) & ~(alignof(T) - 1);
+        const auto padding = (0 - used) & (alignof(T) - 1);
+        if (padding > capacity - used) {
+            fail(Status::workspace_exhausted);
+            return nullptr;
+        }
+        const auto first = used + padding;
         if (first > capacity || count > (capacity - first) / sizeof(T)) {
             fail(Status::workspace_exhausted);
             return nullptr;
@@ -87,7 +92,10 @@ public:
     }
 
     __device__ bool push_back(T item) {
-        if (size_ == capacity_ && !reserve(size_ ? size_ * 2 : 4)) return false;
+        if (size_ == capacity_) {
+            if (size_ > SIZE_MAX / 2) { workspace_.fail(Status::workspace_exhausted); return false; }
+            if (!reserve(size_ ? size_ * 2 : 4)) return false;
+        }
         if (!workspace_.ok()) return false;
         ::new (data_ + size_++) T(item);
         return true;
@@ -97,6 +105,7 @@ public:
         if (first == last) return where;
         const size_t n = last - first;
         const size_t i = where - data_;
+        if (n > SIZE_MAX - size_) { workspace_.fail(Status::workspace_exhausted); return nullptr; }
         if (!reserve(size_ + n)) return nullptr;
         for (size_t end = size_; end > i; --end) ::new (data_ + end + n - 1) T(data_[end - 1]);
         for (size_t k = 0; k < n; ++k) ::new (data_ + i + k) T(first[k]);
@@ -108,7 +117,7 @@ public:
 };
 
 template <class T>
-__device__ void swap(T& a, T& b) { T t = a; a = b; b = t; }
+__host__ __device__ void swap(T& a, T& b) { T t = a; a = b; b = t; }
 
 template <class T>
 __device__ T min(T a, T b) { return a < b ? a : b; }
@@ -117,7 +126,7 @@ template <class T>
 __device__ T max(T a, T b) { return a < b ? b : a; }
 
 template <class T, class Less>
-__device__ void sift_down(T* items, size_t n, size_t i, Less less) {
+__host__ __device__ void sift_down(T* items, size_t n, size_t i, Less less) {
     while (i < n / 2) {
         size_t next = 2 * i + 1;
         if (next + 1 < n && less(items[next], items[next + 1])) ++next;
@@ -155,7 +164,7 @@ public:
 // Keep its partition and final insertion order rather than changing tie order
 // with a stable sort. Sweep values move, but their associated edges do not.
 template <class T, class Less>
-__device__ void sort(T* first, T* last, Less less) {
+__host__ __device__ void sort(T* first, T* last, Less less) {
     if (first == last) return;
     const size_t count = last - first;
     struct Range { T* first; T* last; int depth; };

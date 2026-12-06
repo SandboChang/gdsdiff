@@ -9,9 +9,10 @@ from tempfile import TemporaryDirectory
 from time import perf_counter
 
 from ._filled_coverage_audit import same_filled_coverage
+from ._cpu_reference import _run_file_cpu_reference
+from ._recovery_worker import run_cpu_recovery
 from .api import (
-    CompareRunResult, _GpuComparisonUnavailable, _extract_pair,
-    _input_json, _neutral_compare_status,
+    CompareRunResult, _GpuComparisonUnavailable, _neutral_compare_status,
     _neutral_evidence_report_fields, _record_exact_markdown_artifacts, _validate_native_comparison_grid,
     _write_gpu_polygon_unavailable_markdown,
 )
@@ -20,11 +21,12 @@ from .config import CompareConfig
 from .diff_gds import _write_packed_diff_gds
 from .exact_diff_markdown import (
     PolygonInventoryDelta, PolygonInventoryRecord, _PackedInventorySummary, _canonical_inventory_points,
-    _write_packed_exact_diff_markdown, build_polygon_inventory_delta,
+    _write_packed_exact_diff_markdown,
 )
-from .exact_oracle import ExactOracleResult, LayerExactDiff, _fragment_sort_key, _run_unsplit_checked_oracle, format_twice_area
-from .gds_metadata import read_gds_metadata
-from .grid import resolve_comparison_grid
+from .exact_oracle import (
+    ExactOracleResult, LayerExactDiff, _fragment_sort_key, _require_qualified_gdstk, _run_unsplit_checked_oracle,
+    format_twice_area,
+)
 from .policy import (
     LayerPolicyResult, PolicyClassificationResult, _component_from_fragment,
     _effective_policy_json, classify_exact_differences,
@@ -36,18 +38,6 @@ from .tiling import CpuTilePrefilterResult
 
 _MODE = "cuda-exact-resident"
 _DIRECTIONS = (DifferenceDirection.REMOVAL, DifferenceDirection.ADDITION)
-
-
-def _independent_inputs(config: CompareConfig):
-    a, b = read_gds_metadata(config.old_path), read_gds_metadata(config.new_path)
-    old_top, new_top = config.old_top or config.top, config.new_top or config.top
-    if old_top is None and new_top is None:
-        common = set(a.top_names) & set(b.top_names)
-        if len(common) == 1:
-            old_top = new_top = next(iter(common))
-    grid = resolve_comparison_grid(a, b, dbu=config.dbu, precision=config.precision)
-    old, new = _extract_pair(replace(config, dbu=grid.grid.meters_per_dbu), old_top_name=old_top, new_top_name=new_top)
-    return old, new, _input_json(old, a.to_json()), _input_json(new, b.to_json())
 
 
 @contextmanager
@@ -94,16 +84,19 @@ def _resident_inputs(config: CompareConfig, *, diff_gds: bool):
 
 def _admit_python_evidence(evidence: ResidentEvidence, stats: dict, want_gds: bool, packed: bool) -> None:
     host = stats["host_memory"]
-    packets = (evidence.result.coverage, evidence.result.policy, evidence.result.gds)
+    packets = (evidence.result.coverage, evidence.result.policy, evidence.result.gds, evidence.result.inventory)
     # Tuple vertices are substantially larger than packed int64 pairs. Reserve
     # for both Python results and the working row used by the serializers.
     counts = [item.counts for item in packets[:3 if want_gds else 2]]
     requested = sum(int(c.rows) * 1024 for c in counts)
     if packed:
         largest = max((packet.rows[i].vertex_count for packet in packets for i in range(packet.counts.rows)), default=0)
-        requested += 480 * largest
+        inventory = evidence.result.inventory.counts
+        requested += 480 * largest + 192 * int(inventory.rows)
+        if inventory.rows:
+            requested += 8 * 128 * min(inventory.vertices, max(16384, largest))
     else:
-        requested += sum(int(c.vertices) * 160 for c in counts)
+        requested += sum(int(c.vertices) * 160 for c in counts) + 160 * int(evidence.result.inventory.counts.vertices)
     planned = host["live_bytes"] + requested
     host["planned_python_evidence_bytes"] = requested
     host["planned_peak_bytes"] = max(host["planned_peak_bytes"], planned)
@@ -209,15 +202,20 @@ def _inventory_keys(inventory):
 def _audit(config, exact, policy, inventory):
     import gdstk
 
-    before, after, _, _ = _independent_inputs(config)
-    reference = _run_unsplit_checked_oracle(before.buffer, after.buffer)
-    reference_policy = classify_exact_differences(reference, config.allowed_regions, failure_policy=config.failure_policy)
-    reference_inventory = build_polygon_inventory_delta(before.buffer, after.buffer)
-    coverage_match, coverage_vertices_match = _coverage_parity(_coverage_rows(exact), _coverage_rows(reference))
+    _require_qualified_gdstk()
+    reference = _run_file_cpu_reference(config, full_oracle=_run_unsplit_checked_oracle)
+    reference_policy = classify_exact_differences(reference.exact_result, config.allowed_regions, failure_policy=config.failure_policy)
+    coverage_match, coverage_vertices_match = _coverage_parity(_coverage_rows(exact), _coverage_rows(reference.exact_result))
     policy_match, policy_vertices_match = _coverage_parity(_policy_rows(policy), _policy_rows(reference_policy))
-    inventory_match = _inventory_keys(inventory) == _inventory_keys(reference_inventory)
+    inventory_match = _inventory_keys(inventory) == _inventory_keys(reference.inventory)
+    method = "unsplit-checked"
+    if reference.scope["partition_exact_layers"]:
+        method = "partition-checked"
+    elif reference.scope["winding_certified_layers"]:
+        method = "winding-certified"
     return {
-        "engine": f"gdstk-{gdstk.__version__}-unsplit-checked",
+        "engine": f"gdstk-{gdstk.__version__}-{method}",
+        "reference_scope": reference.scope,
         "match": coverage_match and policy_match and inventory_match,
         "coverage_match": coverage_match, "policy_match": policy_match,
         "coverage_vertices_match": coverage_vertices_match, "policy_vertices_match": policy_vertices_match,
@@ -248,6 +246,7 @@ def _compare_cuda_exact(
         "failures": [], "audit_cpu_oracle": audit_cpu_oracle,
     }
     timings = {}
+    audit_memory: dict[str, int] = {}
     semantics = config.to_json_dict()
     old_input, new_input = {"path": str(config.old_path)}, {"path": str(config.new_path)}
     selection = {"old_top": config.old_top or config.top, "new_top": config.new_top or config.top, "layers": semantics["layers"]}
@@ -282,10 +281,17 @@ def _compare_cuda_exact(
             if audit_cpu_oracle:
                 stage = "independent-unsplit-audit"
                 audit_start = perf_counter()
-                stages["cpu_oracle_audit"] = audit = _audit(config, exact, policy, _materialize_inventory(evidence))
-                timings["cpu_oracle_audit_s"] = perf_counter() - audit_start
+                try:
+                    stages["cpu_oracle_audit"] = audit = run_cpu_recovery(
+                        _audit, config, exact, policy, _materialize_inventory(evidence),
+                        worker_memory=audit_memory,
+                    )
+                finally:
+                    timings["cpu_oracle_audit_s"] = perf_counter() - audit_start
                 if not audit["match"]:
                     raise ValueError("independent unsplit GDSTK audit disagrees with CUDA geometry or inventory")
+            status = _neutral_compare_status(policy, polygon_inventory_delta=evidence, exact_complete=True)
+            layer_reports = build_layer_reports(exact, policy_result=policy, presence_by_layer=presence, polygon_counts_by_layer=counts)
             stage = "evidence-artifacts"
             with _stage_diff_gds(diff_gds_path, evidence):
                 if exact_diff_markdown_path is not None:
@@ -298,10 +304,8 @@ def _compare_cuda_exact(
                     timings["markdown_format_s"] = perf_counter() - format_start
             if diff_gds_path is not None:
                 artifacts["diff_gds"] = str(diff_gds_path)
-            status = _neutral_compare_status(policy, polygon_inventory_delta=evidence, exact_complete=True)
             neutral = _neutral_evidence_report_fields(status, policy, polygon_inventory_delta=evidence, exact_complete=True,
                                                       unsupported_feature_count=0, vertex_sidecar_path=artifacts.get("vertex_sidecar"))
-            layer_reports = build_layer_reports(exact, policy_result=policy, presence_by_layer=presence, polygon_counts_by_layer=counts)
         stages["engine_status"] = "complete"
         backend.update(gpu_requirement_met=True, gpu_diff_complete=True)
     except (MemoryError, OSError, ValueError, RuntimeError, OverflowError) as exc:
@@ -317,6 +321,7 @@ def _compare_cuda_exact(
         errors = (reason,)
         stages["failures"] = [{"stage": stage, "reason": reason}]
         exact, policy = ExactOracleResult(()), PolicyClassificationResult((), _effective_policy_json(config.allowed_regions), config.failure_policy)
+        layer_reports = ()
         neutral = {"evidence_status": status.value, "differences_found": False}
         artifacts.clear()
         if exact_diff_markdown_path is not None:
@@ -340,7 +345,9 @@ def _compare_cuda_exact(
     else:
         rss = getrusage(RUSAGE_SELF).ru_maxrss
         memory = {"host_peak_rss_bytes": rss if sys.platform == "darwin" else rss * 1024,
-                  "host_peak_rss_scope": "process-through-report", "includes_cpu_audit": audit_cpu_oracle}
+                  "host_peak_rss_scope": "process-through-report", "includes_cpu_audit": False}
+    if audit_memory:
+        memory["cpu_audit_worker"] = audit_memory
     report = CompareReport(
         status=status, exact_verification_complete=backend["gpu_diff_complete"], old_input=old_input, new_input=new_input,
         semantics=semantics, selection=selection, backend=backend, prefilter=prefilter.to_json(), exact_fallback=stages,

@@ -4,6 +4,7 @@ from dataclasses import dataclass
 
 import numpy as np
 
+from .._recovery_worker import run_cpu_recovery
 from ..exact_oracle import DiffFragment, ExactLayerTask, LayerExactDiff, _exact_layer_diff_task
 from ..geometry import polygon_bbox, polygon_twice_area
 from .base import BackendCapabilities
@@ -26,6 +27,10 @@ class GdstkExactComponentBackend:
 
 class UnsupportedExactComponent(RuntimeError):
     """Raised when an exact-component backend cannot prove a task exactly."""
+
+
+def _recover_exact_layer_task(task: ExactLayerTask) -> LayerExactDiff:
+    return run_cpu_recovery(_exact_layer_diff_task, task)
 
 
 @dataclass(frozen=True)
@@ -69,15 +74,13 @@ class ManhattanRectExactComponentBackend:
                 try:
                     diffs.append(_compare_rect_set_task(task))
                     rect_set += 1
-                    continue
                 except UnsupportedExactComponent:
-                    pass
-                unsupported += 1
-                if not self.fallback_to_gdstk:
-                    self.stats = RectExactStats(accelerated, fallback, unsupported, cpu_rect_set_tasks=rect_set)
-                    raise
-                diffs.append(_exact_layer_diff_task(task))
-                fallback += 1
+                    unsupported += 1
+                    if not self.fallback_to_gdstk:
+                        self.stats = RectExactStats(accelerated, fallback, unsupported, cpu_rect_set_tasks=rect_set)
+                        raise
+                    diffs.append(_recover_exact_layer_task(task))
+                    fallback += 1
         self.stats = RectExactStats(accelerated, fallback, unsupported, cpu_rect_set_tasks=rect_set)
         return tuple(diffs)
 
@@ -126,7 +129,7 @@ class CudaManhattanRectExactComponentBackend:
                 if not self.fallback_to_gdstk:
                     self.stats = RectExactStats(0, fallback, unsupported, skipped, rect_set, cuda_rect_set)
                     raise
-                diffs[index] = _exact_layer_diff_task(task)
+                diffs[index] = _recover_exact_layer_task(task)
                 fallback += 1
                 continue
             if old_rect is not None and old_rect == new_rect:
@@ -148,7 +151,7 @@ class CudaManhattanRectExactComponentBackend:
                         if not self.fallback_to_gdstk:
                             self.stats = RectExactStats(0, fallback, unsupported, skipped, rect_set, cuda_rect_set)
                             raise
-                        diffs[index] = _exact_layer_diff_task(task)
+                        diffs[index] = _recover_exact_layer_task(task)
                         fallback += 1
             else:
                 old_rects_array = np.zeros((len(cuda_set_items), max_rects, 4), dtype=np.int64)
@@ -181,7 +184,7 @@ class CudaManhattanRectExactComponentBackend:
                             if not self.fallback_to_gdstk:
                                 self.stats = RectExactStats(0, fallback, unsupported, skipped, rect_set, cuda_rect_set)
                                 raise
-                            diffs[index] = _exact_layer_diff_task(task)
+                            diffs[index] = _recover_exact_layer_task(task)
                             fallback += 1
                 else:
                     for row, (index, task, _old_rects, _new_rects) in enumerate(cuda_set_items):
@@ -360,6 +363,10 @@ def _rect_set_minus_rect_set(
     ys = sorted({y for rect in source + cutters for y in (rect[1], rect[3])})
     if len(xs) < 2 or len(ys) < 2:
         return ()
+    # The rectangle recovery holds populated cells until both merge passes.
+    # Do not expand an unbounded Cartesian product after a backend decline.
+    if (len(xs) - 1) * (len(ys) - 1) > 1 << 20:
+        raise UnsupportedExactComponent("rectangle-set grid exceeds the bounded cell budget")
     cells = []
     for x0, x1 in zip(xs, xs[1:]):
         if x0 == x1:

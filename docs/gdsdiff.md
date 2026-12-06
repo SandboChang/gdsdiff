@@ -28,10 +28,12 @@ By default, `gdsdiff` uses `--backend auto`.
 
 - If a supported CUDA or Metal backend is available, it uses the neutral `gpu-polygon`
   evidence path.
-- If no suitable GPU backend is available, it falls back to the CPU `gdstk`
-  oracle while keeping the same neutral evidence contract.
+- If no suitable GPU backend is available, it uses the normal CPU path while
+  keeping the same neutral evidence contract. `--backend cpu` selects this
+  path directly.
 - If a requested GPU comparison fails, the command reports the stage and tries
-  the exact CPU oracle. With `--require-gpu`, a CPU-only result still returns
+  the exact CPU path. This includes device allocation failures. With
+  `--require-gpu`, a CPU-only result still returns
   exit 2. In JSON, `backend.gpu_work_performed` distinguishes actual GPU work
   from runtime availability, and `exact_fallback.cpu_evidence_status` records
   the separate CPU verdict. CPU audit and correction after real GPU work are
@@ -46,6 +48,25 @@ The first command requires actual device work. The second is an independent
 CPU-only reference that reads the original files, not a reuse of native GPU
 inputs. Use the same top, layers, and allowed regions for both. Do not mix
 `--require-gpu` with `--exact` or `--evidence-engine gdstk-oracle`.
+
+### CPU Hierarchy Path
+
+The normal CPU path tries `cpu-hierarchy` on large inputs, including small GDS
+files that expand to large arrays. It builds a compact index of the stored
+cells with no compiler or GPU runtime. At matching placements it compares
+complete local record payloads and skips proven equal occurrences before
+expansion. Remaining vertex sequences and multiplicities are compared exactly
+with a disk-backed multiset; the Boolean only sees complete polygons in
+closed same-layer contact with the verified inventory delta. GDSTK output has
+to certify against the original source fill in that context.
+
+The fast path covers integer-grid boundaries and supported integer reference
+transforms and pitches. It can decline on unsupported elements, grids, large
+changed contexts, or rounding that needs the full layer sweep. When it
+declines, the existing bounded GDSTK reference is tried instead. Its diagnostic
+is in `exact_fallback.cpu_hierarchy`. An explicit `--evidence-engine gdstk-oracle`
+or `--audit-cpu-oracle` still uses independent GDSTK input normalization, not
+the production hierarchy proof.
 
 Use the separate CUDA-only requirement when the comparison itself must stay on
 the device:
@@ -69,28 +90,54 @@ For sparse changes, CUDA keeps the complete closed same-layer contact context,
 including matched touchers. Orthogonal groups keep their integer arrangement.
 Independent diagonal groups can use the general CUDA sweep if their exact
 directional boundaries certify its output. This can include matched diagonal
-touchers; a bounding box alone is not sufficient. A rejected group sends
-only its affected layer to the budget-admitted unsplit sweep. Failed checks,
-device errors, or insufficient memory exit 2 without CPU diff fallback or
-partial exact geometry. Allowance windows never crop the comparison.
+touchers; a bounding box alone is not sufficient. When a local proof cannot
+certify the rounding or topology, CUDA replays the original sweep. It splits
+work at strict Y gaps between complete input records, while preserving the
+full layer's origin and the order of equal-Y events. Within a large band,
+strict X gaps allow separate active edge lists that share the scanbeam
+schedule and intersection order. It does not slice polygons or substitute a
+local sweep with missing events. Large
+recovery jobs advance in bounded arenas, reusing intersection scratch. An
+indivisible band that needs more workspace fails closed. Failed checks, device
+errors, or insufficient memory exit 2 without CPU diff fallback or partial
+exact geometry. Allowance windows never crop the comparison.
 
 Set `--memory-budget-bytes BYTES` in strict CUDA mode to cap comparator-owned
 host and device working allocations separately. This includes input staging,
 sort scratch, coverage, policy, and retained evidence, but not fixed Python
-or CUDA driver usage. The default uses bounded batches and available memory;
-the on-disk GDS size is not a universal memory limit. Regular
-`--require-gpu`, CPU, and Metal are unchanged.
+or CUDA driver usage. The default uses bounded batches and available memory
+with headroom; the on-disk GDS size is not a universal memory limit. Explicit
+CPU and Metal modes do not require CUDA. Automatic CPU recovery and escalation
+from a failed window use an isolated host-memory-limited worker on supported
+platforms, rather than retrying a larger operation in the caller.
 
 Add `--audit-cpu-oracle` to read the inputs independently after device cleanup
-and check unsplit GDSTK directional coverage, allowance classification, and
-complete source vertex multisets. The strict audit supports GDSTK 1.0.1 and
+and check directional coverage, allowance classification, and complete source
+vertex multisets. It packs one layer at a time, not both flattened layouts
+as Python objects. Identical layers require complete normalized vertex and
+record-boundary equality. A large sparse edit can use a proved record multiset
+reduction: keep all same-layer context touching an unmatched polygon and
+certify the GDSTK result by exact winding on the retained source. Oversized
+layers can also split at strict gaps between complete polygons, but a changed
+region with diagonals still needs an exact fill proof. When rounding cannot
+be certified, the audit needs an admissible unsplit checked sweep, not a cropped
+comparison. The strict audit supports GDSTK 1.0.1 and
 1.0.2. Install `gdsdiff[cuda-audit]` to select 1.0.2 reproducibly. This applies
 only to the optional audit, not to ordinary CPU, Metal, or unaudited CUDA use.
 The audit records the actual GDSTK version and distinguishes vertex agreement
 from filled coverage agreement. When paths differ, it checks winding using
 integer orthogonal or exact rational slabs, not just area. The opt-in CPU audit
-runs separately from the strict allocation budget. An unqualified version or
-mismatch returns exit 2 without replacing CUDA evidence.
+runs in its own bounded process after CUDA cleanup. An unqualified version,
+mismatch, or resource rejection returns exit 2 without replacing CUDA evidence.
+The audit worker's address-space limit is at most 2 GiB on supported platforms,
+separate from `--memory-budget-bytes` and the CUDA process's own RSS.
+
+The general exact CPU reference uses the layer-at-a-time path for large
+layouts. Its limit handles both input and Boolean work; large, indivisible
+changes or evidence that cannot fit still fail closed. The legacy CUDA sparse
+paths isolate only the retained Boolean context rather than sending both
+flattened layouts to a worker. They release the native input buffers before a
+separate final CPU audit.
 
 Do not combine the strict requirement with CPU-only evidence options,
 geometry caching, or CPU prefilter/guard options. Optional `--diff-gds` uses

@@ -95,7 +95,7 @@ __device__ bool area_add(Int128& total, const Int128& term) {
     return total.hi != INT64_MIN || total.lo;
 }
 
-__device__ __noinline__ void add_polygon(Workspace& workspace, Clipper& clipper, Path& path, PathRef polygon,
+__device__ __noinline__ void add_polygon(Workspace& workspace, cuda_clipper::ClipperBase& clipper, Path& path, PathRef polygon,
                             Point origin, PolyType type) {
     if (!workspace.ok() || polygon.count < 3) return;
     if (polygon.count > unsigned(INT_MAX) || !path.reserve(polygon.count)) {

@@ -10,6 +10,7 @@
 #include <thrust/iterator/counting_iterator.h>
 #include <thrust/iterator/transform_iterator.h>
 #include <thrust/reduce.h>
+#include <thrust/remove.h>
 #include <thrust/scan.h>
 #include <thrust/sort.h>
 #include <thrust/system/cuda/execution_policy.h>
@@ -17,6 +18,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <climits>
 #include <cstdlib>
 #include <memory>
 #include <memory_resource>
@@ -196,21 +198,31 @@ __global__ void make_sweep_refs(const Point* points, const unsigned* offsets,
     if (i < count) refs[i] = {points + offsets[i], offsets[i + 1] - offsets[i]};
 }
 
-__device__ __noinline__ void sweep(const PathRef* paths, SweepTask task, Workspace& workspace,
-                      unsigned id, GeometrySink sink, bool reverse = false) {
-    Clipper clipper(workspace);
+__device__ __noinline__ void prepare_sweep(const PathRef* paths, SweepTask task, Workspace& workspace,
+                      Clipper& clipper, bool reverse, const unsigned* minima_offsets = nullptr,
+                      const unsigned* minima_ranks = nullptr) {
     Path scratch(workspace);
-    PolyTree result(workspace);
     const unsigned subject_start = reverse ? task.mid : task.first;
     const unsigned subject_end = reverse ? task.end : task.mid;
     const unsigned clip_start = reverse ? task.first : task.mid;
     const unsigned clip_end = reverse ? task.mid : task.end;
     // The GDSTK Python binding appends sequence operands in reverse order.
     // Equal-Y Clipper events can otherwise round differently.
-    for (unsigned i = subject_end; i > subject_start && workspace.ok();)
-        add_polygon(workspace, clipper, scratch, paths[--i], task.origin, cuda_clipper::ptSubject);
-    for (unsigned i = clip_end; i > clip_start && workspace.ok();)
-        add_polygon(workspace, clipper, scratch, paths[--i], task.origin, cuda_clipper::ptClip);
+    const auto add = [&](unsigned i, PolyType type) {
+        const auto first = clipper.minima_count();
+        add_polygon(workspace, clipper, scratch, paths[i], task.origin, type);
+        if (minima_offsets && workspace.ok())
+            clipper.rank_minima(first, minima_ranks + minima_offsets[i], minima_offsets[i + 1] - minima_offsets[i]);
+    };
+    for (unsigned i = subject_end; i > subject_start && workspace.ok();) add(--i, cuda_clipper::ptSubject);
+    for (unsigned i = clip_end; i > clip_start && workspace.ok();) add(--i, cuda_clipper::ptClip);
+}
+
+__device__ __noinline__ void sweep(const PathRef* paths, SweepTask task, Workspace& workspace,
+                      unsigned id, GeometrySink sink, bool reverse = false) {
+    Clipper clipper(workspace);
+    PolyTree result(workspace);
+    prepare_sweep(paths, task, workspace, clipper, reverse);
     if (workspace.ok() && clipper.Execute(task.operation, result, cuda_clipper::pftNonZero, cuda_clipper::pftNonZero))
         emit_tree(workspace, result, task.origin, id, task.kind, sink);
     else
@@ -294,6 +306,12 @@ struct Allowance {
     std::uint64_t halo;
 };
 
+struct RecoveryScope {
+    Box box;
+    std::uint64_t vertices, workspace;
+    unsigned records, layer, direction, reason;
+};
+
 struct ResidentStats {
     double input_s;
     double inventory_s;
@@ -323,6 +341,9 @@ struct ResidentStats {
     unsigned cleanup_status;
     unsigned sensitive_layers;
     std::uint64_t paired_cells, paired_shapes, proof_batches;
+    std::uint64_t replay_bands, replay_identical_bands, replay_largest_vertices, replay_largest_workspace;
+    std::uint64_t sparse_declined_groups, sparse_fractional_groups;
+    RecoveryScope sparse_witness, replay_failure;
     MemoryStats device_memory;
     MemoryStats host_memory;
 };
@@ -389,6 +410,16 @@ struct DownloadedGeometry {
         points.download(out_points.get(), counts.vertices);
         result = {counts, out_rows.release(), out_points.release()};
     }
+};
+
+struct DeferredScope {
+    Box box;
+    unsigned layer;
+};
+
+struct DeferredCoverage {
+    std::pmr::vector<DeferredScope> pending{host_allocator()};
+    DownloadedGeometry settled;
 };
 
 struct ActiveForSweep {
@@ -752,6 +783,7 @@ size_t available_workspace(std::uint64_t budget) {
 std::uint64_t device_limit(std::uint64_t requested) {
     size_t free = 0, total = 0;
     check(cudaMemGetInfo(&free, &total), "measure available CUDA memory");
+    free -= free / 8;
     return requested ? std::min<std::uint64_t>(free, requested) : free;
 }
 
@@ -876,7 +908,8 @@ std::pmr::vector<SweepBatch> workspace_batches(const DeviceBuffer<size_t>& offse
 
 template <class Launch>
 std::unique_ptr<DeviceGeometry> counted_batches(const DeviceBuffer<size_t>& offsets, unsigned tasks, size_t total,
-        std::uint64_t budget, ResidentStats& stats, const char* stage, size_t target, bool coverage, Launch launch) {
+        std::uint64_t budget, ResidentStats& stats, const char* stage, size_t target, bool coverage, Launch launch,
+        GeometryCounts initial_output = {}) {
     if (!tasks) return std::make_unique<DeviceGeometry>(0, 0);
     DeviceBuffer<Status> statuses(tasks);
     const auto run = [&](GeometrySink sink, bool emit) {
@@ -891,6 +924,21 @@ std::unique_ptr<DeviceGeometry> counted_batches(const DeviceBuffer<size_t>& offs
         }
         check_sweeps(statuses, tasks, stats, stage);
     };
+    if (initial_output.rows && initial_output.vertices) {
+        auto first = std::make_unique<DeviceGeometry>(initial_output.rows, initial_output.vertices);
+        const unsigned previous_batches = stats.coverage_batches;
+        try {
+            run(first->sink(), true);
+            return first;
+        } catch (const std::runtime_error&) {
+            // Only a too-small evidence packet can retry the same admitted
+            // tasks. The failed output is private and must not be reused.
+            if (stats.status != Status::output_exhausted) throw;
+            stats.status = Status::ok;
+            stats.invalid_task = 0;
+            stats.coverage_batches = previous_batches;
+        }
+    }
     GeometryCounts size{};
     {
         DeviceBuffer<GeometryCounts> counts(1);
@@ -1158,7 +1206,8 @@ __global__ void emit_orthogonal(const unsigned* offsets, const unsigned* groups,
 
 std::unique_ptr<DeviceGeometry> resolve_sparse_groups(const Record* records, const std::uint64_t* members,
         const unsigned* groups, const std::uint64_t* offsets, unsigned member_count, unsigned jobs, unsigned vertices,
-        const LayerInfo* layers, unsigned old_count, std::uint64_t budget, ResidentStats& stats) {
+        const LayerInfo* layers, unsigned old_count, std::uint64_t budget, ResidentStats& stats,
+        std::pmr::vector<DeferredScope>& pending) {
     using namespace orthogonal_coverage;
     const auto start = Clock::now();
     set_stage(Stage::coverage);
@@ -1175,7 +1224,17 @@ std::unique_ptr<DeviceGeometry> resolve_sparse_groups(const Record* records, con
     std::unique_ptr<DeviceBuffer<SweepTask>> tasks;
     std::unique_ptr<DeviceBuffer<size_t>> sizes;
     std::unique_ptr<DeviceBuffer<LineEvent>> expected;
-    unsigned diagonal_count = 0, expected_count = 0, mixed_count = 0;
+    unsigned diagonal_count = 0, expected_count = 0, mixed_count = 0, orthogonal_count = 0;
+    const auto defer_diagonals = [&] {
+        std::pmr::vector<unsigned> ids(diagonal_count, host_allocator());
+        std::pmr::vector<OrthogonalJob> scopes(jobs, host_allocator());
+        diagonal_ids->download(ids.data(), ids.size());
+        metadata.download(scopes.data(), jobs);
+        for (auto g : ids) pending.push_back({scopes[g].box, scopes[g].layer});
+        stats.sparse_decline = 10 + kDiagonal;
+        stats.sparse_declined_groups += diagonal_count;
+        diagonal_count = expected_count = mixed_count = 0;
+    };
     {
         DeviceBuffer<orthogonal_coverage::Point> points(vertices), loops(kArcFactor * vertices), output(kOutputFactor * vertices);
         DeviceBuffer<unsigned char> sides(member_count);
@@ -1205,17 +1264,43 @@ std::unique_ptr<DeviceGeometry> resolve_sparse_groups(const Record* records, con
         statuses.download(finished.data(), jobs);
         std::pmr::vector<unsigned> diagonals(host_allocator());
         unsigned rows = 0, point_count = 0;
+        unsigned declined_group = UINT_MAX;
         for (unsigned g = 0; g < jobs; ++g) {
             const auto result = finished[g];
             if (result.error == kDiagonal) diagonals.push_back(g);
             else if (result.error) {
-                stats.sparse_decline = 10 + result.error;
-                stats.coverage_s = elapsed(start);
-                return nullptr;
+                if (declined_group == UINT_MAX) declined_group = g;
+                ++stats.sparse_declined_groups;
+                stats.sparse_fractional_groups += result.error == kFractionalCrossing;
             } else {
+                ++orthogonal_count;
                 rows += result.fragment_count;
                 point_count += result.vertex_count;
             }
+        }
+        if (declined_group != UINT_MAX) {
+            const auto reason = finished[declined_group].error;
+            OrthogonalJob job{};
+            unsigned range[2]{};
+            std::uint64_t point_first = 0, point_end = 0;
+            check(cudaMemcpy(&job, metadata.get() + declined_group, sizeof(job), cudaMemcpyDeviceToHost),
+                  "read declined group bounds");
+            check(cudaMemcpy(range, groups + declined_group, sizeof(range), cudaMemcpyDeviceToHost),
+                  "read declined group records");
+            check(cudaMemcpy(&point_first, offsets + range[0], sizeof(point_first), cudaMemcpyDeviceToHost),
+                  "read declined group start");
+            check(cudaMemcpy(&point_end, offsets + range[1], sizeof(point_end), cudaMemcpyDeviceToHost),
+                  "read declined group end");
+            stats.sparse_witness = {job.box, point_end - point_first, 0, range[1] - range[0], job.layer, UINT_MAX, reason};
+            stats.sparse_decline = 10 + reason;
+            std::pmr::vector<OrthogonalJob> scopes(jobs, host_allocator());
+            metadata.download(scopes.data(), jobs);
+            for (unsigned g = 0; g < jobs; ++g)
+                if (finished[g].error) pending.push_back({scopes[g].box, scopes[g].layer});
+            // The checked diagonal proof below is all-or-nothing. Leave
+            // those groups to replay as well, but retain certified orthogonal
+            // groups outside the replayed bands.
+            diagonals.clear();
         }
         diagonal_count = unsigned(diagonals.size());
         if (diagonal_count) {
@@ -1251,9 +1336,7 @@ std::unique_ptr<DeviceGeometry> resolve_sparse_groups(const Record* records, con
                 }
             }
             if (unsafe) {
-                stats.sparse_decline = 10 + kDiagonal;
-                stats.coverage_s = elapsed(start);
-                return nullptr;
+                defer_diagonals();
             }
         }
         orthogonal = std::make_unique<DeviceGeometry>(rows, point_count);
@@ -1295,9 +1378,10 @@ std::unique_ptr<DeviceGeometry> resolve_sparse_groups(const Record* records, con
                 declined.download(&unsafe, 1);
             }
             if (unsafe) {
-                stats.sparse_decline = 10 + kDiagonal;
+                defer_diagonals();
+                stats.orthogonal_groups = stats.coverage_tasks = orthogonal_count;
                 stats.coverage_s = elapsed(start);
-                return nullptr;
+                return orthogonal;
             }
         }
         const GeometryCounts combined{a.vertices + b.vertices, a.rows + b.rows, a.holes + b.holes};
@@ -1309,10 +1393,10 @@ std::unique_ptr<DeviceGeometry> resolve_sparse_groups(const Record* records, con
         result->counts.upload(&combined, 1);
         orthogonal = std::move(result);
     }
-    stats.orthogonal_groups = jobs - diagonal_count;
+    stats.orthogonal_groups = orthogonal_count;
     stats.diagonal_groups = diagonal_count;
     stats.mixed_diagonal_groups = mixed_count;
-    stats.coverage_tasks = jobs;
+    stats.coverage_tasks = orthogonal_count + diagonal_count;
     stats.coverage_s = elapsed(start);
     return orthogonal;
 }
@@ -1333,7 +1417,7 @@ __global__ void rebase_context(const unsigned* source_groups, const std::uint64_
 
 std::unique_ptr<DeviceGeometry> compare_sparse(const Record* records, unsigned count, const unsigned* delta,
         unsigned changes, const DeviceBuffer<LayerInfo>& layers, unsigned layer_count, unsigned old_count,
-        std::uint64_t budget, ResidentStats& stats) {
+        std::uint64_t budget, ResidentStats& stats, std::pmr::vector<DeferredScope>& pending) {
     using namespace orthogonal_coverage;
     auto start = Clock::now();
     if (layer_count >= 65535 || count >= (1u << 30) ||
@@ -1361,29 +1445,35 @@ std::unique_ptr<DeviceGeometry> compare_sparse(const Record* records, unsigned c
         // Every box touching a surplus group is retained, even point contact.
         // Matched records have identical boxes and thus are kept or omitted in
         // balanced pairs. Expanded groups sharing any box are joined.
-        ContextTree full_index(count), expanded(group_count);
-        full_index.build(layers.get(), records);
-        DeviceBuffer<std::uint64_t> context_offsets(group_count + 1);
-        context_offsets.clear(1);
-        count_context<<<blocks(group_count), 256>>>(full_index.view(), seed_groups.get(), group_count, expanded.refs(),
-                                                   context_offsets.get());
-        thrust::inclusive_scan(policy_device(), context_offsets.begin() + 1, context_offsets.begin() + group_count + 1,
-                               context_offsets.begin() + 1);
-        std::uint64_t pairs = 0;
-        check(cudaMemcpy(&pairs, context_offsets.get() + group_count, sizeof(pairs), cudaMemcpyDeviceToHost), "size contact pairs");
-        if (!pairs || pairs > unsigned(INT_MAX) || (budget && pairs > budget / 64)) {
-            stats.sparse_decline = 1;
-            return nullptr;
+        ContextTree expanded(group_count);
+        {
+            ContextTree full_index(count);
+            full_index.build(layers.get(), records);
+            expand_context<<<blocks(group_count), 256>>>(full_index.view(), seed_groups.get(), group_count, expanded.refs());
+            check(cudaGetLastError(), "expand sparse context bounds");
         }
         expanded.build(layers.get());
         init_parents<<<blocks(group_count), 256>>>(parents.get(), group_count);
         connect_boxes<<<blocks(group_count), 256>>>(expanded.view(), parents.get());
-        members = std::make_unique<DeviceBuffer<std::uint64_t>>(pairs);
-        pack_context<<<blocks(group_count), 256>>>(full_index.view(), seed_groups.get(), group_count, parents.get(),
-                                                  context_offsets.get(), members->get());
-        thrust::sort(policy_device(), members->begin(), members->begin() + pairs);
-        auto end = thrust::unique(policy_device(), members->begin(), members->begin() + pairs);
+        ContextTree lookup(group_count);
+        thrust::copy(policy_device(), seed_groups.begin(), seed_groups.begin() + group_count,
+                     thrust::device_pointer_cast(lookup.refs()));
+        lookup.build(layers.get());
+        members = std::make_unique<DeviceBuffer<std::uint64_t>>(count);
+        DeviceBuffer<unsigned> invalid(1);
+        invalid.clear(1);
+        // Assign a record once, no matter how many seed groups it touches.
+        pack_context<<<blocks(count), 256>>>(lookup.view(), records, count, parents.get(), members->get(), invalid.get());
+        unsigned inconsistent = 0;
+        invalid.download(&inconsistent, 1);
+        if (inconsistent) throw std::runtime_error("sparse contact membership is inconsistent");
+        auto end = thrust::remove(policy_device(), members->begin(), members->begin() + count, UINT64_MAX);
         member_count = unsigned(end - members->begin());
+        if (!member_count) {
+            stats.sparse_decline = 1;
+            return nullptr;
+        }
+        thrust::sort(policy_device(), members->begin(), end);
     }
     const auto ordinals = thrust::make_counting_iterator(0u);
     DeviceBuffer<unsigned> groups(group_count + 1);
@@ -1410,7 +1500,7 @@ std::unique_ptr<DeviceGeometry> compare_sparse(const Record* records, unsigned c
     }
     if (total_vertices <= capacity())
         return resolve_sparse_groups(records, members->get(), groups.get(), offsets.get(), member_count,
-                                     jobs, unsigned(total_vertices), layers.get(), old_count, budget, stats);
+                                     jobs, unsigned(total_vertices), layers.get(), old_count, budget, stats, pending);
 
     // The already-closed groups are the units of admission. Do not divide
     // a group's contact context or replace it with a spatial crop.
@@ -1445,10 +1535,13 @@ std::unique_ptr<DeviceGeometry> compare_sparse(const Record* records, unsigned c
                 subgroups.get(), suboffsets.get());
             chunk = resolve_sparse_groups(records, members->get() + member_start, subgroups.get(),
                 suboffsets.get(), count, stop - first, unsigned(positions[stop] - positions[first]),
-                layers.get(), old_count, budget, stage);
+                layers.get(), old_count, budget, stage, pending);
         }
+        stats.sparse_declined_groups += stage.sparse_declined_groups;
+        stats.sparse_fractional_groups += stage.sparse_fractional_groups;
+        if (stage.sparse_witness.reason) stats.sparse_witness = stage.sparse_witness;
+        if (stage.sparse_decline) stats.sparse_decline = stage.sparse_decline;
         if (!chunk) {
-            stats.sparse_decline = stage.sparse_decline;
             stats.coverage_s += coverage_s + stage.coverage_s;
             return nullptr;
         }
@@ -1477,7 +1570,7 @@ std::unique_ptr<DeviceGeometry> compare_sparse(const Record* records, unsigned c
     stats.orthogonal_groups = orthogonal;
     stats.diagonal_groups = diagonal;
     stats.mixed_diagonal_groups = mixed;
-    stats.coverage_tasks = jobs;
+    stats.coverage_tasks = orthogonal + diagonal;
     stats.coverage_batches = batches;
     stats.coverage_s += coverage_s;
     return complete;
@@ -1512,8 +1605,11 @@ std::pmr::vector<SweepBatch> workspace_batches(const DeviceBuffer<size_t>& offse
     return batches;
 }
 
+#include "cuda_exact_replay.hpp"
+
 std::unique_ptr<DeviceGeometry> compare_unsplit(const Record* records, unsigned count, const LayerInfo* layers,
-        unsigned layer_count, unsigned before_count, std::uint64_t memory_budget, ResidentStats& stats) {
+        unsigned layer_count, unsigned before_count, std::uint64_t memory_budget, ResidentStats& stats,
+        DeferredCoverage& deferred, const DeviceGeometry* settled) {
     auto start = Clock::now();
     if (!count) return nullptr;
     const auto ordinals = thrust::make_counting_iterator(0u);
@@ -1545,9 +1641,17 @@ std::unique_ptr<DeviceGeometry> compare_unsplit(const Record* records, unsigned 
     size_t scratch_bytes = 0;
     check(cudaMemcpy(&scratch_bytes, offsets.get() + task_count, sizeof(scratch_bytes), cudaMemcpyDeviceToHost),
           "size unsplit sweep workspace");
+    const auto previous_tasks = stats.coverage_tasks;
     swept_layers.download(&stats.swept_layers, 1);
     swept_tasks.download(&stats.coverage_tasks, 1);
     stats.context_s += elapsed(start);
+
+    if (!deferred.pending.empty() || scratch_bytes > (4ull << 20) ||
+        (active > 1 && scratch_bytes > available_workspace(memory_budget))) {
+        stats.coverage_tasks = previous_tasks;
+        return compare_replay_bands(records, keys, paths, active, layers, layer_count, before_count,
+                                    memory_budget, stats, deferred, settled);
+    }
 
     start = Clock::now();
     auto result = counted_batches(offsets, task_count, scratch_bytes, memory_budget, stats, "CUDA unsplit coverage",
@@ -1568,7 +1672,8 @@ bool compare_resident(PolygonInput before, PolygonInput after, unsigned layer_co
                       DownloadedGeometry& coverage, DownloadedGeometry& policy, DownloadedGeometry& inventory,
                       DownloadedGeometry& gds, Clock::time_point& release,
                       ResidentMode mode = ResidentMode::automatic, const Box* frame = nullptr,
-                      std::unique_ptr<ResidentInput> old_owner = {}, std::unique_ptr<ResidentInput> latest_owner = {}) {
+                      std::unique_ptr<ResidentInput> old_owner = {}, std::unique_ptr<ResidentInput> latest_owner = {},
+                      DeferredCoverage* shared_deferred = nullptr) {
     set_stage(Stage::input);
     auto start = Clock::now();
     if (!old_owner) old_owner = std::make_unique<ResidentInput>(before);
@@ -1650,19 +1755,34 @@ bool compare_resident(PolygonInput before, PolygonInput after, unsigned layer_co
     stats.inventory_s = elapsed(start);
 
     std::unique_ptr<DeviceGeometry> first_owner;
+    DeferredCoverage local_deferred;
+    auto& deferred = shared_deferred ? *shared_deferred : local_deferred;
     set_stage(Stage::context);
-    if (changes && (mode == ResidentMode::closed_context || (mode == ResidentMode::automatic && count >= 32768)))
+    if (changes && (mode == ResidentMode::closed_context || (mode == ResidentMode::automatic && count >= 32768))) {
         first_owner = compare_sparse(records.get(), count, delta.get(), changes, layers, layer_count,
-                                     before.polygon_count, memory_budget, stats);
+                                     before.polygon_count, memory_budget, stats, deferred.pending);
+        if (!first_owner) deferred.pending.clear();
+    }
 
-    if (!first_owner && mode == ResidentMode::closed_context) {
+    if (mode == ResidentMode::closed_context && (!first_owner || !deferred.pending.empty())) {
+        if (first_owner) {
+            set_stage(Stage::download);
+            deferred.settled.download(first_owner->size(), first_owner->rows, first_owner->points);
+        }
         release = Clock::now();
         return !changes;
     }
-    if (!first_owner && mode != ResidentMode::inventory) {
+    if (mode != ResidentMode::inventory && (!first_owner || !deferred.pending.empty())) {
         set_stage(Stage::coverage);
-        stats.coverage_batches = 0;
-        first_owner = compare_unsplit(records.get(), count, layers.get(), layer_count, before.polygon_count, memory_budget, stats);
+        if (!first_owner && deferred.settled.result.counts.rows) {
+            const auto& s = deferred.settled.result;
+            first_owner = std::make_unique<DeviceGeometry>(s.counts.rows, s.counts.vertices);
+            first_owner->counts.upload(&s.counts, 1);
+            first_owner->rows.upload(s.rows, s.counts.rows);
+            first_owner->points.upload(s.points, s.counts.vertices);
+        }
+        first_owner = compare_unsplit(records.get(), count, layers.get(), layer_count, before.polygon_count,
+                                      memory_budget, stats, deferred, first_owner.get());
     }
     set_stage(Stage::download);
     start = Clock::now();
@@ -1818,7 +1938,7 @@ int gds_cuda_exact_files(const char* before, const char* after, const char* old_
         if (!before || !after || (layer_count && !layers) || (mask_count && !masks))
             throw std::invalid_argument("invalid bounded CUDA comparison inputs");
         MemoryBudget device(stats.device_memory, device_limit(memory_budget));
-        MemoryBudget host(stats.host_memory, host_limit ? host_limit : SIZE_MAX);
+        MemoryBudget host(stats.host_memory, host_limit);
         DeviceBudgetScope device_scope(device);
         HostBudgetScope host_scope(host);
         Clock::time_point release;
@@ -1864,8 +1984,7 @@ int gds_cuda_exact_diff(const PolygonInput* old, const PolygonInput* latest, uns
             throw std::invalid_argument("invalid resident CUDA comparison inputs");
         }
         MemoryBudget device(result->stats.device_memory, device_limit(total_budget ? memory_budget : 0));
-        MemoryBudget host(result->stats.host_memory,
-                          host_limit ? host_limit : total_budget && memory_budget ? memory_budget : SIZE_MAX);
+        MemoryBudget host(result->stats.host_memory, host_limit);
         DeviceBudgetScope device_scope(device);
         HostBudgetScope host_scope(host);
         DownloadedGeometry coverage, policy, inventory, gds;

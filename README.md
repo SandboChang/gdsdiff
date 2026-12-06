@@ -2,8 +2,9 @@
 
 `gdsdiff` compares the geometry and hierarchy of two GDSII layouts and emits
 neutral, machine-readable evidence. The CLI automatically uses a prepared CUDA
-or Metal backend when available, with exact CPU `gdstk` as the reference and
-fallback.
+or Metal backend when available and otherwise compares on CPU. For large sparse
+changes, the CPU path skips matching hierarchy without flattening it. GDSTK
+provides the general CPU reference and the optional independent GPU audit.
 
 The package is usable on CPU-only machines. CUDA, Metal, CMake, and compiler
 toolchains are runtime capabilities, not mandatory Python dependencies.

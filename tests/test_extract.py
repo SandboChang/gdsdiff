@@ -1,10 +1,38 @@
 from __future__ import annotations
 
+from decimal import Decimal
+
 import numpy as np
 import gdstk
+import pytest
 
 from gdsdiff import LayerSpec, extract_gds_polygons
+from gdsdiff import extract
 from gdsdiff.geometry import FLAG_FEWER_THAN_THREE_POINTS, FLAG_ZERO_AREA
+
+
+@pytest.mark.parametrize("grid", (Decimal("0.5"), Decimal("0.3")))
+def test_batched_packing_matches_recordwise_snap_vertices_and_flags(monkeypatch, grid):
+    monkeypatch.setattr(extract, "_NORMALIZATION_BATCH_VERTICES", 7)
+    shapes = [
+        gdstk.Polygon([(-0.25, 0.25), (3.75, 0), (3.75, 0), (1, 6), (-0.25, 0.25)], layer=7),
+        gdstk.rectangle((1, 1), (2, 2), layer=2),  # Excluded, but source ids do not move.
+        gdstk.Polygon([(0, 0)] * 3, layer=7),
+        gdstk.Polygon([(0, 0), (4, 4), (0, 4), (4, 0)], layer=7),
+        gdstk.rectangle((0, 0), (2**32, 2**32), layer=7),  # Area wraps to 0 in int64.
+        gdstk.rectangle((-2, -4), (2, 4), layer=7, datatype=1),
+    ]
+    layers = {LayerSpec(7, 0), LayerSpec(7, 1)}
+    expected, error = extract._extract_polygon_records(shapes, layers, grid, Decimal(1))
+    remaining = list(shapes)
+    buffer, stats = extract._pack_gdstk_polygons(remaining, layers, grid, Decimal(1))
+    actual = [(int(buffer.source_ids[i]), buffer.layer_table.layers[int(buffer.layer_ids[i])],
+               tuple(map(tuple, buffer.polygon_vertices(i).tolist())), tuple(buffer.bboxes[i]), int(buffer.flags[i]))
+              for i in range(buffer.polygon_count)]
+    assert not remaining
+    assert actual == expected
+    assert stats.raw_polygon_count == len(shapes)
+    assert stats.max_snap_error_dbu == error
 
 
 def test_extract_simple_rectangle_to_integer_buffer(tmp_path):

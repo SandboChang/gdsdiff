@@ -357,6 +357,14 @@ void accumulate(ResidentStats& result, const ResidentStats& layer) {
     result.policy_contained += layer.policy_contained;
     result.sensitive_layers += layer.sensitive_layers;
     result.proof_batches += layer.proof_batches;
+    result.replay_bands += layer.replay_bands;
+    result.replay_identical_bands += layer.replay_identical_bands;
+    result.replay_largest_vertices = std::max(result.replay_largest_vertices, layer.replay_largest_vertices);
+    result.replay_largest_workspace = std::max(result.replay_largest_workspace, layer.replay_largest_workspace);
+    result.sparse_declined_groups += layer.sparse_declined_groups;
+    result.sparse_fractional_groups += layer.sparse_fractional_groups;
+    if (layer.sparse_witness.reason) result.sparse_witness = layer.sparse_witness;
+    if (layer.replay_failure.reason) result.replay_failure = layer.replay_failure;
     if (layer.status != Status::ok) {
         result.status = layer.status;
         result.invalid_task = layer.invalid_task;
@@ -674,6 +682,7 @@ void compare_files(const char* a_path, const char* b_path, const char* a_name, c
             masks.push_back(mask);
         }
         DownloadedGeometry raw, classified, delta, gds_rows;
+        DeferredCoverage deferred;
         const auto launch = [&](auto query, bool residual, ResidentMode mode, ResidentStats& stage_stats,
                                 DownloadedGeometry& input_delta) {
             set_stage(Stage::input);
@@ -682,9 +691,20 @@ void compare_files(const char* a_path, const char* b_path, const char* a_name, c
             auto q = upload_layer(latest, b, key, residual, query, AllRecords{}, count_layer(latest, b, key, residual, query));
             const double input_s = elapsed(load);
             const bool proof = mode == ResidentMode::inventory;
-            const bool complete = compare_resident({}, {}, 1, proof ? nullptr : masks.data(),
-                proof ? 0 : unsigned(masks.size()), 0, !proof && want_gds, stage_stats,
-                raw, classified, input_delta, gds_rows, release, mode, &frame, std::move(p), std::move(q));
+            const auto tag_layer = [&] {
+                stage_stats.sparse_witness.layer = key;
+                stage_stats.replay_failure.layer = key;
+            };
+            bool complete;
+            try {
+                complete = compare_resident({}, {}, 1, proof ? nullptr : masks.data(),
+                    proof ? 0 : unsigned(masks.size()), 0, !proof && want_gds, stage_stats,
+                    raw, classified, input_delta, gds_rows, release, mode, &frame, std::move(p), std::move(q), &deferred);
+            } catch (...) {
+                tag_layer();
+                throw;
+            }
+            tag_layer();
             stage_stats.input_s += input_s;
             return complete;
         };

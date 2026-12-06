@@ -11,6 +11,7 @@ from time import perf_counter
 from typing import Callable
 
 from ._boolean_evidence import _BooleanEvidenceError, _attach_boolean_diagnostics, _collect_boolean_diagnostics
+from ._cpu_reference import _LARGE_REFERENCE_INPUT_BYTES, _large_reference_inputs, _run_file_cpu_reference
 from .cache import (
     CachedGeometry,
     load_cached_pair_verdict,
@@ -73,6 +74,7 @@ from .source_edge_diff import exact_result_from_source_edges
 from .surplus_coverage import run_record_delta_surplus_coverage_probe
 from .tiling import CpuTilePrefilterResult, TileConfig, run_cpu_tile_prefilter
 from .windowed_exact import WindowedExactResult, run_windowed_exact_oracle
+from ._recovery_worker import RecoveryResourceError, in_recovery_worker, run_cpu_recovery
 from .windows import CandidateWindow, WindowConfig, build_candidate_windows
 
 
@@ -213,7 +215,7 @@ def compare_gds_files(
                     command=command,
                     start=start,
                 )
-            except _BooleanEvidenceError as exc:
+            except (_BooleanEvidenceError, RecoveryResourceError) as exc:
                 result = _incomplete_boolean_comparison(
                     config, exc, backend_info=backend_info | {"exact_mode": exact}, command=command, start=start,
                     markdown_path=markdown_path, exact_diff_markdown_path=exact_diff_markdown_path,
@@ -370,8 +372,31 @@ def _compare_gds_files(
         if cached_pair_result is not None:
             return cached_pair_result
 
+    exact_selection = _select_exact_component_backend(exact_component_backend) if exact else None
+    layered_reference = None
+    default_cpu = (
+        backend_info.get("name") == Backend.CPU.value and exact_component_backend == "none"
+        and config.evidence_engine == EvidenceEngine.AUTO and use_fast_shortcuts
+        and not (use_native_geometry_guard or use_structural_guard or verify_exact_after_fast or config.geometry_cache_dir)
+    )
+    if exact_selection is not None and exact_selection.executor is None:
+        large_cpu_input = _large_reference_inputs(config)
+    else:
+        large_cpu_input = default_cpu and _large_reference_inputs(config, conservative=True)
+    if large_cpu_input:
+        exact_selection = exact_selection or _select_exact_component_backend(exact_component_backend)
+        if default_cpu and not exact:
+            layered_reference = _run_normal_cpu_verification(
+                config, large_input=True, include_inventory=exact_diff_markdown_path is not None,
+            )
+        else:
+            layered_reference = _run_layered_exact_verification(
+                config, exact_selection.to_json(), include_inventory=exact_diff_markdown_path is not None,
+            )
     cached_geometry: tuple[CachedGeometry | None, CachedGeometry | None] = (None, None)
-    if not exact and config.geometry_cache_dir is not None:
+    if layered_reference is not None:
+        timings = {"extract_s": layered_reference.extract_s}
+    elif not exact and config.geometry_cache_dir is not None:
         cache_start = perf_counter()
         old_cached, new_cached = _cached_geometry_pair(
             config,
@@ -397,24 +422,31 @@ def _compare_gds_files(
     exact_verification_complete = True
     layer_exact_status = "complete"
     warnings: tuple[str, ...] = ()
-    if exact:
+    if exact_selection is not None:
         exact_oracle_start = perf_counter()
-        exact_selection = _select_exact_component_backend(exact_component_backend)
-        exact_result = run_full_exact_oracle(
-            old_extraction.buffer,
-            new_extraction.buffer,
-            component_partition=exact_selection.component_partition,
-            component_executor=exact_selection.executor,
-        )
-        timings["exact_oracle_s"] = perf_counter() - exact_oracle_start
+        if layered_reference is None:
+            exact_result = run_full_exact_oracle(
+                old_extraction.buffer,
+                new_extraction.buffer,
+                component_partition=exact_selection.component_partition,
+                component_executor=exact_selection.executor,
+            )
+            timings["exact_oracle_s"] = perf_counter() - exact_oracle_start
+            exact_backend = exact_selection.to_json()
+        else:
+            exact_result = layered_reference.exact_result
+            timings["exact_oracle_s"] = layered_reference.exact_s
+            exact_backend = layered_reference.exact_component_backend
         prefilter = CpuTilePrefilterResult(candidate_tiles=())
         windows: tuple[CandidateWindow, ...] = ()
         exact_fallback = {
             "mode": "full",
             "window_count": 0,
             "escalated_layers": [],
-            "exact_component_backend": exact_selection.to_json(),
+            "exact_component_backend": exact_backend,
         }
+        if "cpu_hierarchy" in exact_backend:
+            exact_fallback["cpu_hierarchy"] = exact_backend["cpu_hierarchy"]
     else:
         canonical_start = perf_counter()
         old_canonical_ids, new_canonical_ids = _shared_canonical_ids(
@@ -426,6 +458,7 @@ def _compare_gds_files(
         timings["canonical_s"] = perf_counter() - canonical_start
         tile_config = TileConfig(tile_size=config.tile_size)
         prefilter_start = perf_counter()
+        prefilter_failure = None
         try:
             prefilter = _run_tile_prefilter(
                 backend_info,
@@ -436,10 +469,16 @@ def _compare_gds_files(
                 tile_config,
             )
         except _GpuComparisonUnavailable as exc:
+            prefilter_failure = str(exc) or type(exc).__name__
+        if prefilter_failure is not None:
+            # Don't retain flattened inputs (or their traceback) while the
+            # production CPU fallback opens its own streamed index.
+            del old_extraction, new_extraction, old_canonical_ids, new_canonical_ids, cached_geometry
+            old_cached = new_cached = None
             return _gpu_failure_cpu_fallback(
                 config,
                 backend_info,
-                failures=[{"stage": "gpu-tile-prefilter", "reason": str(exc)}],
+                failures=[{"stage": "gpu-tile-prefilter", "reason": prefilter_failure}],
                 timings=timings,
                 warnings=_release_polygon_gpu(backend_info.get("name"), timings),
                 command=command,
@@ -529,12 +568,12 @@ def _compare_gds_files(
             geometry_mode = str(exact_fallback.get("mode", "geometry"))
             full_exact_start = perf_counter()
             exact_selection = _select_exact_component_backend(exact_component_backend)
-            exact_result = run_full_exact_oracle(
-                old_extraction.buffer,
-                new_extraction.buffer,
-                component_partition=exact_selection.component_partition,
-                component_executor=exact_selection.executor,
-            )
+            options = dict(component_partition=exact_selection.component_partition,
+                           component_executor=exact_selection.executor)
+            if exact_selection.executor is None:
+                exact_result = run_cpu_recovery(run_full_exact_oracle, old_extraction.buffer, new_extraction.buffer, **options)
+            else:
+                exact_result = run_full_exact_oracle(old_extraction.buffer, new_extraction.buffer, **options)
             timings["full_exact_oracle_s"] = perf_counter() - full_exact_start
             timings["geometry_status_s"] = geometry_status_s
             exact_verification_complete = True
@@ -553,7 +592,7 @@ def _compare_gds_files(
             }
     timings["exact_s"] = perf_counter() - start - timings["extract_s"]
 
-    policy_result = classify_exact_differences(
+    policy_result = layered_reference.policy_result if layered_reference is not None else classify_exact_differences(
         exact_result,
         config.allowed_regions,
         failure_policy=config.failure_policy,
@@ -574,11 +613,11 @@ def _compare_gds_files(
         artifacts["markdown"] = str(markdown_path)
     if exact_diff_markdown_path is not None:
         inventory_delta_start = perf_counter()
-        polygon_inventory_delta = (
-            build_polygon_inventory_delta(old_extraction.buffer, new_extraction.buffer)
-            if exact_verification_complete
-            else None
-        )
+        polygon_inventory_delta = None
+        if layered_reference is not None:
+            polygon_inventory_delta = layered_reference.polygon_inventory_delta
+        elif exact_verification_complete:
+            polygon_inventory_delta = build_polygon_inventory_delta(old_extraction.buffer, new_extraction.buffer)
         timings["polygon_inventory_delta_s"] = perf_counter() - inventory_delta_start
         artifacts["exact_diff_markdown"] = str(
             write_exact_diff_markdown(
@@ -591,30 +630,39 @@ def _compare_gds_files(
             ).path
         )
 
-    layer_presence, layer_counts = _layer_summaries(old_extraction.buffer, new_extraction.buffer)
-    layer_reports = build_layer_reports(
-        exact_result,
-        policy_result=policy_result,
-        presence_by_layer=layer_presence,
-        polygon_counts_by_layer=layer_counts,
-        candidate_tile_counts_by_layer=_candidate_tile_counts(prefilter),
-        exact_window_counts_by_layer=_window_counts(windows),
-        exact_status=layer_exact_status,
-    )
+    if layered_reference is not None:
+        layer_reports = layered_reference.layers
+        old_input, new_input = layered_reference.old_input, layered_reference.new_input
+        selection = layered_reference.selection
+    else:
+        layer_presence, layer_counts = _layer_summaries(old_extraction.buffer, new_extraction.buffer)
+        layer_reports = build_layer_reports(
+            exact_result,
+            policy_result=policy_result,
+            presence_by_layer=layer_presence,
+            polygon_counts_by_layer=layer_counts,
+            candidate_tile_counts_by_layer=_candidate_tile_counts(prefilter),
+            exact_window_counts_by_layer=_window_counts(windows),
+            exact_status=layer_exact_status,
+        )
+        old_input = _input_json(old_extraction, old_metadata.to_json())
+        new_input = _input_json(new_extraction, new_metadata.to_json())
+        selection = {"old_top": old_extraction.top_name, "new_top": new_extraction.top_name,
+                     "layers": config.to_json_dict()["layers"]}
     timings["total_s"] = perf_counter() - start
     report = CompareReport(
         status=policy_result.status,
         exact_verification_complete=exact_verification_complete,
-        old_input=_input_json(old_extraction, old_metadata.to_json()),
-        new_input=_input_json(new_extraction, new_metadata.to_json()),
+        old_input=old_input,
+        new_input=new_input,
         semantics=config.to_json_dict(),
-        selection={"old_top": old_extraction.top_name, "new_top": new_extraction.top_name, "layers": config.to_json_dict()["layers"]},
+        selection=selection,
         backend=backend_info
         | {
-            "exact_mode": exact,
+            "exact_mode": exact or layered_reference is not None,
             "fast_shortcuts_enabled": use_fast_shortcuts,
             "geometry_cache_enabled": config.geometry_cache_dir is not None,
-        },
+        } | ({"evidence_engine_selected": "cpu-hierarchy"} if exact_fallback.get("cpu_hierarchy", {}).get("used") else {}),
         prefilter=prefilter.to_json(),
         exact_fallback=exact_fallback,
         layers=layer_reports,
@@ -772,11 +820,13 @@ def _extract_one(args) -> ExtractionResult:
 
 
 def _should_extract_pair_in_parallel(config: CompareConfig) -> bool:
+    if in_recovery_worker():
+        return False
     try:
         total_size = Path(config.old_path).stat().st_size + Path(config.new_path).stat().st_size
     except OSError:
         return False
-    return total_size >= _parallel_extract_pair_min_bytes()
+    return _parallel_extract_pair_min_bytes() <= total_size < _LARGE_REFERENCE_INPUT_BYTES
 
 
 def _parallel_extract_pair_min_bytes() -> int:
@@ -1140,11 +1190,12 @@ def _gpu_failure_cpu_fallback(
     verification = None
     failures = list(failures)
     gpu_failure = f"{failures[0]['stage']}: {failures[0]['reason']}"
+    worker_memory = {}
     if cpu_failure is None:
         try:
-            verification = _run_full_exact_verification(
-                config, force_small_component_partition=True, allow_sparse_audit=True,
-                allow_verified_sparse=allow_verified_sparse,
+            verification = _run_normal_cpu_verification(
+                config, isolate_oracle=True, force_small_component_partition=True, allow_sparse_audit=True,
+                allow_verified_sparse=allow_verified_sparse, worker_memory=worker_memory,
             )
         except (ValueError, RuntimeError, OSError, OverflowError, MemoryError) as exc:
             cpu_failure = exc
@@ -1152,6 +1203,8 @@ def _gpu_failure_cpu_fallback(
         failures.append({"stage": "cpu-fallback", "reason": str(cpu_failure) or type(cpu_failure).__name__})
     timings["cpu_fallback_s"] = perf_counter() - fallback_start
     complete = verification is not None
+    hierarchy = verification.exact_component_backend.get("cpu_hierarchy") if complete else None
+    engine = "cpu-hierarchy" if hierarchy and hierarchy["used"] else "gdstk-oracle"
     gpu_work_performed = _gpu_primary_work_performed(None, record_delta)
     mode = "gpu-record-delta-plus-cpu-oracle-fallback" if gpu_work_performed else "cpu-gdstk-oracle-after-gpu-failure"
     if complete:
@@ -1174,8 +1227,12 @@ def _gpu_failure_cpu_fallback(
         selection = {"old_top": old_top, "new_top": new_top, "layers": config.to_json_dict()["layers"]}
         layers = ()
     if native_inputs is not None:
-        old_input = old_input | native_inputs[0]
-        new_input = new_input | native_inputs[1]
+        if engine == "cpu-hierarchy":
+            old_input = native_inputs[0] | old_input
+            new_input = native_inputs[1] | new_input
+        else:
+            old_input = old_input | native_inputs[0]
+            new_input = new_input | native_inputs[1]
     else:
         old_input = old_input | {"native_polygon_parse_complete": False}
         new_input = new_input | {"native_polygon_parse_complete": False}
@@ -1188,9 +1245,12 @@ def _gpu_failure_cpu_fallback(
         note = "GPU requirement was not met. "
     else:
         note = "GPU comparison did not complete. "
-    note += "Exact coverage evidence is from the CPU oracle." if complete and gpu_work_performed else (
-        "Exact evidence below is CPU-only." if complete else "CPU fallback did not complete either."
-    )
+    if complete and gpu_work_performed:
+        note += "Exact coverage evidence is from the CPU comparison." if engine == "cpu-hierarchy" else (
+            "Exact coverage evidence is from the CPU oracle."
+        )
+    else:
+        note += "Exact evidence below is CPU-only." if complete else "CPU fallback did not complete either."
     warnings = (note,) + tuple(f"{failure['stage']}: {failure['reason']}" for failure in failures) + warnings
     artifacts: dict[str, str] = {}
     if exact_diff_markdown_path is not None:
@@ -1228,7 +1288,7 @@ def _gpu_failure_cpu_fallback(
             "name": backend_info["name"] if gpu_work_performed else "cpu",
             "fallback_reason": gpu_failure,
             "evidence_engine_requested": config.evidence_engine.value,
-            "evidence_engine_selected": "gdstk-oracle",
+            "evidence_engine_selected": engine,
             "gpu_polygon_available": False,
             "gpu_record_delta_available": gpu_work_performed,
             "gpu_work_performed": gpu_work_performed,
@@ -1241,14 +1301,17 @@ def _gpu_failure_cpu_fallback(
         prefilter=prefilter.to_json(),
         exact_fallback={
             "mode": mode,
-            "engine": "gdstk-oracle",
+            "engine": engine,
             "engine_status": "complete" if complete else "failed",
             "cpu_evidence_status": cpu_status.value,
             "audit_cpu_oracle": False,
+            "cpu_recovery_worker": worker_memory,
             "window_count": 0,
             "escalated_layers": [],
             "failures": failures,
-        } | ({"cuda_orthogonal_coverage": orthogonal_coverage | {"used": False}} if orthogonal_coverage is not None else {}),
+        } | ({"cuda_orthogonal_coverage": orthogonal_coverage | {"used": False}} if orthogonal_coverage is not None else {})
+        | ({"exact_component_backend": verification.exact_component_backend} if complete else {})
+        | ({"cpu_hierarchy": hierarchy} if hierarchy is not None else {}),
         layers=layers,
         allowed_policy=policy_result.effective_policy,
         unexpected_summary={key: policy_summary[key] for key in ("expected_area_dbu2", "unexpected_area_dbu2")},
@@ -1330,11 +1393,14 @@ def _try_gpu_polygon_evidence_path(
     if cpu_neutral_fallback:
         audit_start = perf_counter()
         audit_backend = _default_cpu_audit_component_backend(exact_component_backend)
-        verification = _run_full_exact_verification(
-            config,
-            exact_component_backend=audit_backend,
-            force_small_component_partition=True,
+        options = dict(exact_component_backend=audit_backend, force_small_component_partition=True)
+        recovery_memory = {}
+        verification = _run_normal_cpu_verification(
+            config, isolate_oracle=config.backend != Backend.CPU, worker_memory=recovery_memory, **options,
         )
+        hierarchy = verification.exact_component_backend.get("cpu_hierarchy")
+        used_hierarchy = bool(hierarchy and hierarchy["used"])
+        cpu_engine = "cpu-hierarchy" if used_hierarchy else "gdstk-oracle"
         timings = {
             "native_parse_s": 0.0,
             "h2d_upload_s": 0.0,
@@ -1342,18 +1408,21 @@ def _try_gpu_polygon_evidence_path(
             "gpu_xor_s": 0.0,
             "gpu_record_emit_s": 0.0,
             "markdown_format_s": 0.0,
-            "cpu_oracle_audit_s": perf_counter() - audit_start,
+            "cpu_oracle_audit_s": 0.0 if used_hierarchy else perf_counter() - audit_start,
             "extract_s": verification.extract_s,
             "exact_s": verification.exact_s,
         }
+        if used_hierarchy:
+            timings["cpu_hierarchy_s"] = perf_counter() - audit_start
         policy_result = verification.policy_result
         exact_result = verification.exact_result
         polygon_inventory_delta = verification.polygon_inventory_delta
         exact_complete = True
-        warnings = ("No suitable GPU backend was selected; CPU gdstk oracle produced complete neutral exact evidence.",)
+        warnings = ("CPU hierarchical comparison produced complete neutral exact evidence." if used_hierarchy else
+                    "No suitable GPU backend was selected; CPU gdstk oracle produced complete neutral exact evidence.",)
         exact_fallback = {
-            "mode": "cpu-gdstk-oracle-neutral-fallback",
-            "engine": "gdstk-oracle",
+            "mode": "cpu-hierarchy-exact" if used_hierarchy else "cpu-gdstk-oracle-neutral-fallback",
+            "engine": cpu_engine,
             "engine_status": "complete",
             "audit_cpu_oracle": False,
             "window_count": 0,
@@ -1361,6 +1430,10 @@ def _try_gpu_polygon_evidence_path(
             "failures": [],
             "exact_component_backend": verification.exact_component_backend,
         }
+        if hierarchy is not None:
+            exact_fallback["cpu_hierarchy"] = hierarchy
+        if recovery_memory:
+            exact_fallback["cpu_recovery_worker"] = recovery_memory
         old_input = verification.old_input
         new_input = verification.new_input
         selection = verification.selection
@@ -1519,15 +1592,15 @@ def _try_gpu_polygon_evidence_path(
                     nonlocal verified_sparse, tried_unaligned_sparse, sparse_decline_reason
                     sparse_start = perf_counter()
                     try:
-                        aligned = _run_aligned_sparse_exact_oracle(
-                            old_native.buffer, new_native.buffer, reject_flagged_context=True,
-                        )
-                        if aligned is not None or _record_layouts_match(old_native.buffer, new_native.buffer):
-                            return aligned
+                        if _record_layouts_match(old_native.buffer, new_native.buffer):
+                            return _run_aligned_sparse_exact_oracle(
+                                old_native.buffer, new_native.buffer, reject_flagged_context=True, isolate_booleans=True,
+                            )
                         tried_unaligned_sparse = True
                         bounds = _record_delta_bounds(old_native.buffer, new_native.buffer, record_delta)
                         verified_sparse = _run_verified_sparse_exact_oracle(
                             old_native.buffer, new_native.buffer, candidate_bounds=bounds,
+                            fill_proof="prefer", isolate_booleans=True,
                         )
                         timings["native_sparse_proof_s"] = verified_sparse.proof_s
                         timings["native_sparse_boolean_s"] = verified_sparse.boolean_s
@@ -1642,15 +1715,17 @@ def _try_gpu_polygon_evidence_path(
                         if not tried_unaligned_sparse and old_native.oracle_reuse_eligible and new_native.oracle_reuse_eligible:
                             native_start = perf_counter()
                             try:
-                                native_correction = _run_aligned_sparse_exact_oracle(old_native.buffer, new_native.buffer)
+                                native_correction = _run_aligned_sparse_exact_oracle(
+                                    old_native.buffer, new_native.buffer, isolate_booleans=True,
+                                )
                             except _BooleanEvidenceError as exc:
                                 coverage_failures.append({"stage": "native-hole-correction", "reason": str(exc)})
                             timings["source_edge_native_buffer_correction_s"] = perf_counter() - native_start
 
                         if native_correction is None or audit_cpu_oracle:
                             try:
-                                source_edge_cpu_verification = _run_full_exact_verification(
-                                    config,
+                                source_edge_cpu_verification = run_cpu_recovery(
+                                    _run_full_exact_verification, config,
                                     exact_component_backend="gdstk",
                                     include_inventory=tried_unaligned_sparse,
                                     allow_sparse_audit=True,
@@ -1932,17 +2007,45 @@ def _try_gpu_polygon_evidence_path(
                 exact_fallback["sparse_coverage"].update(verified_sparse.to_json())
         if sparse_decline_reason is not None:
             exact_fallback["sparse_coverage_declined"] = sparse_decline_reason
+        if old_native is not None and new_native is not None and not native_oracle_audit_failed:
+            inventory_start = perf_counter()
+            if orthogonal_complete:
+                polygon_inventory_delta = orthogonal_attempt.inventory
+                timings["polygon_inventory_delta_source"] = "verified-cuda-orthogonal-context"
+                timings["cuda_orthogonal_inventory_s"] = orthogonal_stats["inventory_s"]
+            elif verified_sparse is not None:
+                polygon_inventory_delta = verified_sparse.inventory
+                timings["polygon_inventory_delta_source"] = "verified-sparse-record-context"
+            elif source_edge_cpu_verification is not None and source_edge_cpu_verification.polygon_inventory_delta is not None:
+                polygon_inventory_delta = source_edge_cpu_verification.polygon_inventory_delta
+                timings["polygon_inventory_delta_source"] = "independent-gdstk-extraction"
+            elif record_delta is not None:
+                polygon_inventory_delta = build_polygon_inventory_delta_from_record_delta(
+                    old_native.buffer, new_native.buffer, record_delta,
+                )
+                timings["polygon_inventory_delta_source"] = f"{_record_delta_accelerator(record_delta)}-record-delta"
+            else:
+                polygon_inventory_delta = build_polygon_inventory_delta(old_native.buffer, new_native.buffer)
+                timings["polygon_inventory_delta_source"] = "cpu-full-canonical"
+            timings["polygon_inventory_delta_s"] = perf_counter() - inventory_start
+        old_input = _native_polygon_input_json(config.old_path, old_top_name, old_native)
+        new_input = _native_polygon_input_json(config.new_path, new_top_name, new_native)
+        # An independent audit should not overlap two full native buffers
+        # with its own copies of the input. Only changed evidence survives.
+        old_native = new_native = None
         if audit_cpu_oracle and exact_complete:
             audit_start = perf_counter()
             audit_backend = _default_cpu_audit_component_backend(exact_component_backend)
+            audit_worker_memory = {}
             try:
-                verification = source_edge_cpu_verification or _run_full_exact_verification(
-                    config,
+                verification = source_edge_cpu_verification or run_cpu_recovery(
+                    _run_full_exact_verification, config,
                     exact_component_backend=audit_backend,
                     force_small_component_partition=True,
                     include_inventory=verified_sparse is not None or orthogonal_complete,
                     allow_sparse_audit=True,
                     allow_verified_sparse=verified_sparse is not None,
+                    worker_memory=audit_worker_memory,
                 )
             except (ValueError, RuntimeError, OSError, OverflowError, MemoryError) as exc:
                 timings["cpu_oracle_audit_s"] = perf_counter() - audit_start
@@ -1950,10 +2053,7 @@ def _try_gpu_polygon_evidence_path(
                     config, backend_info,
                     failures=[{"stage": "cpu-oracle-audit", "reason": str(exc)}], timings=timings,
                     warnings=cleanup_warnings, record_delta=record_delta, cpu_failure=exc,
-                    native_inputs=(
-                        _native_polygon_input_json(config.old_path, old_top_name, old_native),
-                        _native_polygon_input_json(config.new_path, new_top_name, new_native),
-                    ),
+                    native_inputs=(old_input, new_input),
                     command=command, start=start, **output_paths,
                 )
             timings["cpu_oracle_audit_s"] = perf_counter() - audit_start
@@ -1976,6 +2076,8 @@ def _try_gpu_polygon_evidence_path(
                 audit_summary["result_uses_cpu_correction"] = True
             exact_fallback["audit_cpu_oracle"] = True
             exact_fallback["exact_component_backend"] = verification.exact_component_backend
+            if audit_worker_memory:
+                exact_fallback["cpu_oracle_audit_worker"] = audit_worker_memory
             if not audit_summary["match"] and sparse_exact_result is not None:
                 native_oracle_audit_failed = True
                 exact_result = verification.exact_result
@@ -2034,31 +2136,9 @@ def _try_gpu_polygon_evidence_path(
             exact_fallback["cpu_oracle_audit"] = audit_summary
             if not audit_summary["match"]:
                 warnings = warnings + ("CPU gdstk audit did not match GPU evidence; see exact_fallback.cpu_oracle_audit.",)
-        if old_native is not None and new_native is not None and not native_oracle_audit_failed:
-            inventory_start = perf_counter()
-            if orthogonal_complete:
-                polygon_inventory_delta = orthogonal_attempt.inventory
-                timings["polygon_inventory_delta_source"] = "verified-cuda-orthogonal-context"
-                timings["cuda_orthogonal_inventory_s"] = orthogonal_stats["inventory_s"]
-            elif verified_sparse is not None:
-                polygon_inventory_delta = verified_sparse.inventory
-                timings["polygon_inventory_delta_source"] = "verified-sparse-record-context"
-            elif source_edge_cpu_verification is not None and source_edge_cpu_verification.polygon_inventory_delta is not None:
-                polygon_inventory_delta = source_edge_cpu_verification.polygon_inventory_delta
-                timings["polygon_inventory_delta_source"] = "independent-gdstk-extraction"
-            elif record_delta is not None:
-                polygon_inventory_delta = build_polygon_inventory_delta_from_record_delta(
-                    old_native.buffer,
-                    new_native.buffer,
-                    record_delta,
-                )
-                timings["polygon_inventory_delta_source"] = f"{_record_delta_accelerator(record_delta)}-record-delta"
-            else:
-                polygon_inventory_delta = build_polygon_inventory_delta(old_native.buffer, new_native.buffer)
-                timings["polygon_inventory_delta_source"] = "cpu-full-canonical"
-            timings["polygon_inventory_delta_s"] = perf_counter() - inventory_start
-        old_input = _native_polygon_input_json(config.old_path, old_top_name, old_native)
-        new_input = _native_polygon_input_json(config.new_path, new_top_name, new_native)
+        if native_oracle_audit_failed:
+            polygon_inventory_delta = None
+            timings.pop("polygon_inventory_delta_source", None)
         selection = {"old_top": old_top_name, "new_top": new_top_name, "layers": config.to_json_dict()["layers"]}
         if exact_diff_markdown_path is not None:
             markdown_start = perf_counter()
@@ -2166,7 +2246,7 @@ def _try_gpu_polygon_evidence_path(
         | {
             "exact_mode": False,
             "evidence_engine_requested": config.evidence_engine.value,
-            "evidence_engine_selected": "gdstk-oracle" if cpu_neutral_fallback else "gpu-polygon",
+            "evidence_engine_selected": cpu_engine if cpu_neutral_fallback else "gpu-polygon",
             "gpu_polygon_available": (
                 coverage_result is not None or sparse_exact_result is not None or polygon_fragment_exact_result is not None
             ),
@@ -3157,6 +3237,9 @@ def _run_full_exact_verification(
     allow_sparse_audit: bool = False,
     allow_verified_sparse: bool = False,
 ) -> _FullExactVerification:
+    exact_selection = _select_exact_component_backend(exact_component_backend)
+    if exact_selection.executor is None and _large_reference_inputs(config):
+        return _run_layered_exact_verification(config, exact_selection.to_json(), include_inventory=include_inventory)
     start = perf_counter()
     old_metadata = read_gds_metadata(config.old_path)
     new_metadata = read_gds_metadata(config.new_path)
@@ -3176,7 +3259,6 @@ def _run_full_exact_verification(
     )
     extract_s = perf_counter() - start
     exact_start = perf_counter()
-    exact_selection = _select_exact_component_backend(exact_component_backend)
     exact_result = None
     verified_sparse = None
     exact_backend = exact_selection.to_json()
@@ -3237,6 +3319,74 @@ def _run_full_exact_verification(
         exact_s=exact_s,
         exact_component_backend=exact_backend,
         polygon_inventory_delta=inventory,
+    )
+
+
+def _run_normal_cpu_verification(config, *, large_input=False, isolate_oracle=False, worker_memory=None, **options):
+    """Choose the production CPU engine without changing any audit entry point."""
+    requested = str(options.get("exact_component_backend") or "none").strip().lower()
+    if requested in {"none", "gdstk", "gdstk-full"} and (large_input or _large_reference_inputs(config, conservative=True)):
+        stream_memory = {}
+        try:
+            from ._cpu_hierarchy import _try_cpu_hierarchy
+
+            reference, decline = (
+                run_cpu_recovery(_try_cpu_hierarchy, config, worker_memory=stream_memory)
+                if os.name == "posix" else _try_cpu_hierarchy(config)
+            )
+        except (ImportError, RecoveryResourceError) as exc:
+            reference, decline = None, str(exc)
+        hierarchy = {"used": reference is not None, "worker": stream_memory}
+        if reference is not None:
+            hierarchy.update(reference.scope)
+            if worker_memory is not None:
+                worker_memory.update(stream_memory)
+            exact_backend = _select_exact_component_backend(requested).to_json() | {"cpu_hierarchy": hierarchy}
+            return _verification_from_reference(config, exact_backend, reference)
+        hierarchy["decline_reason"] = decline
+        return _run_layered_exact_verification(
+            config, _select_exact_component_backend(requested).to_json() | {"cpu_hierarchy": hierarchy},
+            include_inventory=options.get("include_inventory", True), worker_memory=worker_memory,
+        )
+
+    return (
+        run_cpu_recovery(_run_full_exact_verification, config, worker_memory=worker_memory, **options)
+        if isolate_oracle and os.name == "posix" else _run_full_exact_verification(config, **options)
+    )
+
+
+def _run_layered_exact_verification(config, exact_backend, *, include_inventory, worker_memory=None):
+    worker = {}
+    if os.name == "posix":
+        reference = run_cpu_recovery(
+            _run_file_cpu_reference, config, include_inventory=include_inventory, worker_memory=worker,
+        )
+    else:
+        reference = _run_file_cpu_reference(config, include_inventory=include_inventory)
+    if worker_memory is not None:
+        worker_memory.update(worker)
+    return _verification_from_reference(config, exact_backend | {"reference_scope": reference.scope, "reference_worker": worker},
+                                        reference)
+
+
+def _verification_from_reference(config, exact_backend, reference):
+    exact_result = reference.exact_result
+    policy = classify_exact_differences(exact_result, config.allowed_regions, failure_policy=config.failure_policy)
+    counts = reference.counts
+    layers = build_layer_reports(exact_result, policy_result=policy, polygon_counts_by_layer=counts,
+                                 presence_by_layer={layer: (a > 0, b > 0) for layer, (a, b) in counts.items()})
+    old, new = reference.inputs
+    return _FullExactVerification(
+        exact_result=exact_result,
+        policy_result=policy,
+        old_input=old,
+        new_input=new,
+        selection={"old_top": old["selected_top"], "new_top": new["selected_top"], "layers": config.to_json_dict()["layers"]},
+        layers=layers,
+        extract_s=reference.extract_s,
+        exact_s=reference.exact_s,
+        exact_component_backend=exact_backend,
+        polygon_inventory_delta=reference.inventory,
     )
 
 

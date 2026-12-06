@@ -103,7 +103,10 @@ def run_windowed_exact_oracle(
             layer_diffs.append(LayerExactDiff(layer, old_minus, new_minus, xor))
 
         if escalated_layers:
-            full = run_full_exact_oracle(old_buffer, new_buffer, layers=escalated_layers, precision=precision)
+            from ._recovery_worker import run_cpu_recovery
+
+            full = run_cpu_recovery(run_full_exact_oracle, old_buffer, new_buffer,
+                                    layers=escalated_layers, precision=precision, workers=1)
             layer_diffs.extend(full.layers)
 
     return WindowedExactResult(

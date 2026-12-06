@@ -74,7 +74,15 @@ def test_cuda_tile_prefilter_failure_is_reported_as_cpu_evidence(tmp_path, monke
     assert result.report.backend["gpu_work_performed"] is False
 
 
-def test_gpu_required_parse_failure_runs_cpu_once_not_as_audit(tmp_path, monkeypatch):
+@pytest.fixture
+def in_process_cpu_recovery(monkeypatch):
+    # These dispatch tests inject GDSTK/native failures in this interpreter.
+    # The fresh process and its hard limit are tested separately.
+    monkeypatch.setattr(api_module, "run_cpu_recovery",
+                        lambda target, *args, limit=None, worker_memory=None, **kwargs: target(*args, **kwargs))
+
+
+def test_gpu_required_parse_failure_runs_cpu_once_not_as_audit(tmp_path, monkeypatch, in_process_cpu_recovery):
     monkeypatch.setattr(api_module, "discover_native_capabilities", lambda: _capabilities(cuda=True))
     old, new = _pair(tmp_path)
     markdown = tmp_path / "exact.md"
@@ -104,7 +112,7 @@ def test_gpu_required_parse_failure_runs_cpu_once_not_as_audit(tmp_path, monkeyp
     assert "Exact evidence below is CPU-only." in markdown.read_text(encoding="utf-8")
 
 
-def test_gpu_required_kernel_failure_cleans_up_before_fallback(tmp_path, monkeypatch):
+def test_gpu_required_kernel_failure_cleans_up_before_fallback(tmp_path, monkeypatch, in_process_cpu_recovery):
     monkeypatch.setattr(api_module, "discover_native_capabilities", lambda: _capabilities(cuda=True))
     old, new = _pair(tmp_path)
     verify = api_module._run_full_exact_verification
@@ -189,7 +197,7 @@ def test_gpu_required_identical_input_does_not_use_cpu_identity_shortcut(tmp_pat
     assert result.report.backend["cuda_kernel_count"] > 0
 
 
-def test_gpu_hole_correction_reuses_native_buffers_and_matches_independent_oracle(tmp_path, monkeypatch):
+def test_gpu_hole_correction_reuses_native_buffers_and_matches_independent_oracle(tmp_path, monkeypatch, in_process_cpu_recovery):
     if not discover_native_capabilities().cuda_ctypes_available:
         pytest.skip("CUDA polygon backend unavailable")
     old, new = tmp_path / "outer.gds", tmp_path / "inner.gds"
@@ -204,7 +212,7 @@ def test_gpu_hole_correction_reuses_native_buffers_and_matches_independent_oracl
     ))
     sparse_oracle = api_module._run_aligned_sparse_exact_oracle
 
-    def skip_early_sparse(old, new, *, reject_flagged_context=False):
+    def skip_early_sparse(old, new, *, reject_flagged_context=False, isolate_booleans=False):
         return None if reject_flagged_context else sparse_oracle(old, new)
 
     monkeypatch.setattr(api_module, "_run_aligned_sparse_exact_oracle", skip_early_sparse)
@@ -233,7 +241,8 @@ def test_gpu_hole_correction_reuses_native_buffers_and_matches_independent_oracl
 
     monkeypatch.setattr(
         api_module, "_run_aligned_sparse_exact_oracle",
-        lambda *args, reject_flagged_context=False: None if reject_flagged_context else api_module.ExactOracleResult(()),
+        lambda *args, reject_flagged_context=False, isolate_booleans=False:
+        None if reject_flagged_context else api_module.ExactOracleResult(()),
     )
     mismatch = compare_gds_files(config, audit_cpu_oracle=True)
     assert mismatch.status == CompareStatus.INTERNAL_MISMATCH
@@ -279,7 +288,7 @@ def _sidecar_vertex_records(path):
     )
 
 
-def test_cuda_unaligned_hole_correction_audits_coverage_and_inventory(tmp_path, monkeypatch):
+def test_cuda_unaligned_hole_correction_audits_coverage_and_inventory(tmp_path, monkeypatch, in_process_cpu_recovery):
     if not discover_native_capabilities().cuda_ctypes_available:
         pytest.skip("CUDA polygon backend unavailable")
     old, new = _nested_sparse_pair(tmp_path, extra_polygon=True)
@@ -335,7 +344,7 @@ def test_cuda_unaligned_hole_correction_audits_coverage_and_inventory(tmp_path, 
     assert all(row[0] == "coverage_component" for row in _sidecar_vertex_records(tmp_path / "bad_diff_vertices.jsonl"))
 
 
-def test_cuda_unaligned_numerical_failure_never_reports_exact_evidence(tmp_path, monkeypatch):
+def test_cuda_unaligned_numerical_failure_never_reports_exact_evidence(tmp_path, monkeypatch, in_process_cpu_recovery):
     if not discover_native_capabilities().cuda_ctypes_available:
         pytest.skip("CUDA polygon backend unavailable")
     old, new = _nested_sparse_pair(tmp_path, extra_polygon=True)
@@ -387,7 +396,7 @@ def test_incomplete_gpu_candidates_are_reported_and_cpu_proof_recovers(tmp_path,
                for row in _sidecar_vertex_records(tmp_path / "fallback_diff_vertices.jsonl"))
 
 
-def test_cuda_sparse_coverage_matches_exact_gdstk_and_audits_after_release(tmp_path, monkeypatch):
+def test_cuda_sparse_coverage_matches_exact_gdstk_and_audits_after_release(tmp_path, monkeypatch, in_process_cpu_recovery):
     if not discover_native_capabilities().cuda_ctypes_available:
         pytest.skip("CUDA polygon backend unavailable")
     old, new = _nested_sparse_pair(tmp_path)
@@ -466,13 +475,13 @@ def test_cuda_keeps_aligned_inventory_only_edits_without_hole_shortcut(tmp_path)
     assert result.report.inventory_delta_count == 2
 
 
-def test_cuda_sparse_error_continues_to_existing_coverage(tmp_path, monkeypatch):
+def test_cuda_sparse_error_continues_to_existing_coverage(tmp_path, monkeypatch, in_process_cpu_recovery):
     if not discover_native_capabilities().cuda_ctypes_available:
         pytest.skip("CUDA polygon backend unavailable")
     old, new = _nested_sparse_pair(tmp_path)
     oracle = api_module._run_aligned_sparse_exact_oracle
 
-    def fail_early(old_buffer, new_buffer, *, reject_flagged_context=False):
+    def fail_early(old_buffer, new_buffer, *, reject_flagged_context=False, isolate_booleans=False):
         if reject_flagged_context:
             raise RuntimeError("sparse coverage unavailable")
         return oracle(old_buffer, new_buffer)

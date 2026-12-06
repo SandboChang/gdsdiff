@@ -4,10 +4,13 @@ from __future__ import annotations
 from collections import Counter, defaultdict
 from dataclasses import dataclass
 from time import perf_counter
+from typing import Literal
 
 import numpy as np
 
 from ._boolean_evidence import _BooleanEvidenceError, _checked_gdstk_boolean, _verified_boolean_recovery
+from ._filled_coverage_audit import _proves_directional_fill
+from ._recovery_worker import run_cpu_recovery
 from .config import LayerSpec
 from .exact_diff_markdown import PolygonInventoryDelta, _canonical_inventory_points, _inventory_delta_for_indices
 from .exact_oracle import (
@@ -28,6 +31,7 @@ _MAX_BBOX_CHECKS = 1_000_000_000
 _MAX_CONTEXT_RECORDS = 20_000
 _MAX_CONTEXT_VERTICES = 1_000_000
 _MAX_RECOVERY_RECORDS = 2048
+_MAX_CERTIFIED_GROUP_VERTICES = 4096
 _VERTICES_PER_BATCH = 262_144
 _KEY_FIELDS = ("left", "bottom", "right", "top", "vertices", "flags")
 _KEY_DTYPE = np.dtype([(field, np.int64) for field in _KEY_FIELDS])
@@ -86,6 +90,8 @@ def _run_verified_sparse_exact_oracle(
     new: PolygonBuffer,
     *,
     candidate_bounds: dict[LayerSpec, set[BBox]] | None = None,
+    fill_proof: Literal["off", "prefer", "require"] = "off",
+    isolate_booleans: bool = False,
 ) -> _VerifiedSparseCoverage:
     proof_start = perf_counter()
     layer_ids = old.layer_table.index_by_layer, new.layer_table.index_by_layer
@@ -140,28 +146,53 @@ def _run_verified_sparse_exact_oracle(
         raise _SparseCoverageDeclined("verified record changes exceed sparse work limits")
     proof_s = perf_counter() - proof_start
     boolean_start = perf_counter()
+    contexts = tuple(
+        (layer, tuple(_record_points(old, index) for index in a), tuple(_record_points(new, index) for index in b))
+        if layer_inventory.changed_count else (layer, (), ())
+        for layer, (a, b, layer_inventory) in retained.items()
+    )
+    if isolate_booleans:
+        # Only the small proven context needs isolation. Marshaling both
+        # flattened layouts here used to duplicate the dominant working set.
+        diffs, partitioned, reflected = run_cpu_recovery(_sparse_context_differences, contexts, fill_proof)
+    else:
+        diffs, partitioned, reflected = _sparse_context_differences(contexts, fill_proof)
+    return _VerifiedSparseCoverage(
+        ExactOracleResult(diffs), inventory, proof_s, perf_counter() - boolean_start,
+        sum(len(items[0]) for items in retained.values()), sum(len(items[1]) for items in retained.values()),
+        partitioned, reflected,
+    )
+
+
+def _sparse_context_differences(contexts, fill_proof):
     diffs = []
     partitioned = reflected = 0
     with _verified_boolean_recovery("verified-sparse-coverage"):
-        for layer, (old_indices, new_indices, layer_inventory) in retained.items():
-            if not layer_inventory.changed_count:
+        for layer, a, b in contexts:
+            if not a and not b:
                 diffs.append(LayerExactDiff(layer))
                 continue
-            a = tuple(_record_points(old, index) for index in old_indices)
-            b = tuple(_record_points(new, index) for index in new_indices)
-            removed, partitioned_a, reflected_a = _directional_difference(layer, a, b)
-            added, partitioned_b, reflected_b = _directional_difference(layer, b, a)
-            partitioned += partitioned_a + partitioned_b
-            reflected += reflected_a + reflected_b
+            if fill_proof == "require":
+                removed, added, partitions, reflections = _certified_group_differences(layer, a, b)
+            else:
+                removed, partitioned_a, reflected_a = _directional_difference(layer, a, b)
+                added, partitioned_b, reflected_b = _directional_difference(layer, b, a)
+                partitions, reflections = partitioned_a + partitioned_b, reflected_a + reflected_b
+                # Preserve the checked warning/retry convention. A successful
+                # sweep can still silently emit a filled contour over its hole.
+                if (fill_proof == "prefer" and not partitions and
+                        (_possibly_overlapping_output(removed) or _possibly_overlapping_output(added))):
+                    try:
+                        removed, added, partitions, reflections = _certified_group_differences(layer, a, b)
+                    except _SparseCoverageDeclined:
+                        pass
+            partitioned += partitions
+            reflected += reflections
             if _fragment_vertices(removed).keys() & _fragment_vertices(added).keys():
                 raise _BooleanEvidenceError(f"gdstk {layer.layer}:{layer.datatype} emitted a loop in both directions")
             diffs.append(LayerExactDiff(layer, removed, added, tuple(sorted(removed + added, key=_fragment_sort_key))))
 
-    return _VerifiedSparseCoverage(
-        ExactOracleResult(tuple(diffs)), inventory, proof_s, perf_counter() - boolean_start,
-        sum(len(items[0]) for items in retained.values()), sum(len(items[1]) for items in retained.values()),
-        partitioned, reflected,
-    )
+    return tuple(diffs), partitioned, reflected
 
 
 def _touching_mask(buffer: PolygonBuffer, indices: np.ndarray, seeds: set[BBox]) -> np.ndarray:
@@ -279,6 +310,53 @@ def _record_points(buffer, index):
 
 def _fragment_vertices(fragments):
     return Counter(_canonical_inventory_points(fragment.points) for fragment in fragments)
+
+
+def _possibly_overlapping_output(fragments):
+    if len(fragments) > _MAX_RECOVERY_RECORDS:
+        return False
+    active = []
+    for left, bottom, right, top in sorted(f.bbox for f in fragments):
+        active = [box for box in active if left < box[0]]
+        if any(bottom < high and low < top for _, low, high in active):
+            return True
+        active.append((right, bottom, top))
+    return False
+
+
+def _certified_group_differences(layer, old, new):
+    if len(old) + len(new) > _MAX_RECOVERY_RECORDS:
+        raise _SparseCoverageDeclined("retained context exceeds the fill proof record limit")
+    groups = _independent_bbox_components(old, new)
+    removed, added = [], []
+    partitioned = bool(old) + bool(new) if len(groups) > 1 else 0
+    reflected = 0
+    for a, b in groups:
+        for subject, clip, out in ((a, b, removed), (b, a, added)):
+            if not subject:
+                continue
+            if sum(map(len, subject + clip)) > _MAX_CERTIFIED_GROUP_VERTICES:
+                raise _SparseCoverageDeclined("closed contact group exceeds the fill proof vertex limit")
+            fragments, retried = _certified_difference(layer, subject, clip)
+            out.extend(fragments)
+            reflected += retried
+    return (tuple(sorted(removed, key=_fragment_sort_key)), tuple(sorted(added, key=_fragment_sort_key)),
+            partitioned, reflected)
+
+
+def _certified_difference(layer, subject, clip):
+    # Reflections can repair a silent topology error, but agreement between
+    # sweeps alone isn't proof. Check the original source fill exactly.
+    with _verified_boolean_recovery("integer-winding-source-proof"):
+        for reflect in ((1, 1), (1, -1), (-1, 1)):
+            try:
+                fragments = _difference(layer, subject, clip, reflect=reflect)
+            except _BooleanEvidenceError:
+                continue
+            if (sum(len(f.points) for f in fragments) <= _MAX_CERTIFIED_GROUP_VERTICES and
+                    _proves_directional_fill(subject, clip, (f.points for f in fragments))):
+                return fragments, reflect != (1, 1)
+        raise _SparseCoverageDeclined("checked GDSTK paths did not certify the unrounded source fill")
 
 
 def _directional_difference(layer, subject, clip):

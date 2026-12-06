@@ -45,6 +45,7 @@ def main() -> int:
         _run((str(before), str(changed), "--backend", "cpu", "--json-report", str(report)), 1)
         _run((str(root / "missing.gds"), str(changed), "--backend", "cpu"), 2)
         jsonschema.validate(json.loads(report.read_text(encoding="utf-8")), schema)
+        _check_cpu_hierarchy(root, schema)
         if args.cpu_audit or args.cuda_exact:
             _check_cpu_audit_oracle(before, changed)
         if args.cuda_exact:
@@ -68,6 +69,35 @@ def _write_gds(path: Path, lower: tuple[int, int], upper: tuple[int, int]) -> Pa
 
 def _rectangle(x0: int, y0: int, x1: int, y1: int) -> tuple[tuple[int, int], ...]:
     return ((x0, y0), (x1, y0), (x1, y1), (x0, y1))
+
+
+def _check_cpu_hierarchy(root: Path, schema: dict) -> None:
+    before, after = (root / name for name in ("array-before.gds", "array-after.gds"))
+    for path in (before, after):
+        library = gdstk.Library(unit=1e-6, precision=1e-6)
+        leaf = library.new_cell("LEAF")
+        leaf.add(gdstk.rectangle((0, 0), (3, 4), layer=1))
+        top = library.new_cell("TOP")
+        top.add(gdstk.Reference(leaf, columns=1000, rows=1000, spacing=(10, 20)))
+        if path == after:
+            top.add(gdstk.rectangle((9100, 3), (9108, 7), layer=1))
+        library.write_gds(path)
+
+    output = root / "array-report.json"
+    _run((str(before), str(after), "--backend", "cpu", "--json-report", str(output)), 1)
+    report = json.loads(output.read_text(encoding="utf-8"))
+    jsonschema.validate(report, schema)
+    hierarchy = report["exact_fallback"].get("cpu_hierarchy", {})
+    layer, = report["layers"]
+    if not (
+        report["exact_verification_complete"]
+        and report["backend"].get("evidence_engine_selected") == "cpu-hierarchy"
+        and hierarchy.get("skipped_records") == 2_000_000
+        and hierarchy.get("context_records") == 3
+        and layer["new_minus_old_area_dbu2"] == "29"
+        and report["inventory_delta_count"] == 1
+    ):
+        raise RuntimeError(f"installed CPU comparison did not verify the sparse array edit: {hierarchy}")
 
 
 def _check_filled_ring(paths) -> None:

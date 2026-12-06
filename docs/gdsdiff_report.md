@@ -33,7 +33,21 @@ Check `exact_verification_complete` together with `status` and
 `--require-gpu`; use `backend.gpu_work_performed` and
 `backend.gpu_requirement_met`, not availability alone. The failure stage and
 reason appear in `exact_fallback.failures`; `cpu_evidence_status` can record
-the independent CPU verdict when the requested GPU run failed.
+the CPU verdict when the requested GPU run failed. This is fallback evidence,
+not an audit of the failed attempt.
+
+For the production CPU hierarchy path, check `exact_fallback.cpu_hierarchy.used`
+and the selected engine `cpu-hierarchy`. `paired_cells` counts paired definitions
+at proved equal placements. `skipped_records` counts equal occurrences across
+both inputs that were not expanded. `residual_records` counts the remaining
+occurrences, while `residual_visits` counts actual record materializations in
+the exact disk-backed proof, which can keep zero-pitch repetitions symbolic.
+`changed_records` is the complete inventory delta, and `context_records` and
+`context_vertices` describe the geometry retained for coverage. `worker`
+contains the enforced address-space limit and the measured RSS when available;
+`index_accounted_bytes` is a working allocation estimate, not an RSS reading.
+If the path is declined, check `decline_reason` and the final engine. A failed
+GPU attempt may have an earlier, separate RAM peak before CPU fallback begins.
 
 For `--require-gpu-diff`, check `backend.gpu_diff_complete` and
 `exact_verification_complete`. Both must be true. Mode `cuda-exact-resident`
@@ -41,8 +55,12 @@ uses device inventory, context proof, directional coverage and policy without
 CPU fallback. `exact_fallback.cuda_resident` reports verified cell reuse,
 inventory proof batches, `orthogonal_groups`, `diagonal_groups`, and the subset
 `mixed_diagonal_groups` that retained context from both inputs. `swept_layers`
-counts unsplit layer jobs. A declined local proof can retry the affected
-layer unsplit; it cannot publish a partial result. `coverage_batches` counts
+counts layers evaluated with the general sweep convention. When replay is
+needed, `replay_bands`, `replay_identical_bands`, `replay_largest_vertices`,
+and `replay_largest_workspace` describe the admitted work. Bands are separated
+by strict Y gaps; no record is cropped at a band boundary. A declined local
+proof leaves unrelated certified groups in place when they lie outside the
+replayed bands. It cannot publish a partial result. `coverage_batches` counts
 emission launches. `policy_tasks` counts clipping jobs, and `policy_contained`
 counts components classified directly by a containing allowance. Strict
 failures get exit 2 and no exact geometry artifact references.
@@ -60,11 +78,22 @@ failures get exit 2 and no exact geometry artifact references.
   Host admission for Python evidence is separately planned, not CUDA
   allocation telemetry. The compatibility normalizer reserves for GDSTK
   cell-local allocations that its native ledger cannot measure.
+- `sparse_declined_groups` and `sparse_fractional_groups` count group
+  diagnostics observed before recovery. `sparse_witness` describes a
+  representative declined group; `replay_failure` identifies a terminal
+  replay job when one was selected. Scope bounds are integer DBU.
 - `memory.host_peak_rss_bytes` is process RSS through report creation where
   supported, including fixed runtime costs and earlier work in the same
-  process. For RSS through exit use a fresh CLI process and capture the no-GDS
-  runtime separately. Fixed driver and sampled board usage are not part
+  process. A separate audit worker's address-space cap and observed RSS are
+  in `memory.cpu_audit_worker`. For RSS through exit use a fresh CLI process
+  and capture the no-GDS runtime separately. Fixed driver and sampled board usage are not part
   of the comparator-owned CUDA allocation peak.
+- On the large CPU reference path, `exact_fallback.exact_component_backend`
+  describes the reference scope and `reference_worker` records the worker when
+  started there. A worker started for CPU fallback is reported separately under
+  `exact_fallback.cpu_recovery_worker`. A separate legacy CUDA audit reports its
+  worker under `exact_fallback.cpu_oracle_audit_worker`. Per-process peaks are
+  not additive; to measure concurrent RAM, sample the process tree.
 - `cleanup_status=0` and `device_memory.live_bytes=0` indicate released
   comparator buffers. `cuda_release_s` reports completion of cleanup;
   a strict failure still records its cleanup status.
@@ -128,7 +157,13 @@ The strict CPU audit checks `coverage_match` by layer and direction and
 not enough. `coverage_vertices_match` and `policy_vertices_match` retain the
 representation comparison, and `inventory_vertices_match` remains required.
 `cpu_oracle_audit.engine` includes the installed qualified GDSTK version,
-for example `gdstk-1.0.2-unsplit-checked`.
+for example `gdstk-1.0.2-unsplit-checked`. The `winding-certified` and
+`partition-checked` engine suffixes identify audits that also used a bounded
+reference proof. `cpu_oracle_audit.reference_scope` counts `identical_record_layers`,
+`winding_certified_layers`, `partition_exact_layers`, and `unsplit_layers`.
+The winding certificate compares directional fill against the original retained
+source, not against the GPU output. It rejects overlapping output fragments and
+does not permit a fractional change just because two rounded sweeps agree.
 If vertices differ, equivalence must still be proved by exact winding. The
 nonorthogonal check splits rational slabs at segment crossings, without
 resnapping. If equivalence cannot be proved, the audit fails.

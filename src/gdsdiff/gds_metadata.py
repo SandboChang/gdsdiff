@@ -33,7 +33,10 @@ def read_gds_metadata(path: str | Path) -> GdsMetadata:
     import gdstk
 
     path = Path(path)
-    lib = gdstk.read_gds(str(path))
+    return _metadata_from_library(path, gdstk.read_gds(str(path), filter=()))
+
+
+def _metadata_from_library(path, lib) -> GdsMetadata:
     return GdsMetadata(
         path=path,
         unit_m=decimal_from_number(lib.unit),

@@ -208,13 +208,18 @@ inline void append_inventory(const GeometryRow* rows, const Point* points, unsig
     std::ofstream md(markdown, std::ios::binary | std::ios::app), json(sidecar, std::ios::binary | std::ios::app);
     md.exceptions(std::ios::failbit | std::ios::badbit);
     json.exceptions(std::ios::failbit | std::ios::badbit);
-    constexpr unsigned chunk = 2048;
+    constexpr unsigned chunk = 512;
     constexpr unsigned workers = 8;
-    for (unsigned wave = 0; wave < count; wave += chunk * workers) {
+    constexpr std::uint64_t vertex_window = 16384;
+    for (unsigned first = 0; first < count;) {
         std::vector<std::future<Block>> blocks;
-        for (unsigned first = wave; first < std::min(count, wave + chunk * workers); first += chunk) {
-            const unsigned end = std::min(count, first + chunk);
+        while (first < count && blocks.size() < workers) {
+            unsigned end = first + 1;
+            std::uint64_t vertices = rows[first].vertex_count;
+            while (end < count && end - first < chunk && vertices + rows[end].vertex_count <= vertex_window)
+                vertices += rows[end++].vertex_count;
             blocks.push_back(std::async(std::launch::async, render, rows, points, layer_pairs, ids.data(), first, end, preview));
+            first = end;
         }
         for (auto& future : blocks) {
             const auto block = future.get();

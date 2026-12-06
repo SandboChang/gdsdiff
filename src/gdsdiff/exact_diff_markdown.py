@@ -947,11 +947,14 @@ def _least_cyclic_rotation_index(points: tuple[tuple[int, int], ...]) -> int:
 
 
 def _is_axis_aligned_rectangle_vertices(vertices) -> bool:
-    return len({int(value) for value in vertices[:, 0]}) == 2 and len({int(value) for value in vertices[:, 1]}) == 2
+    return _is_axis_aligned_rectangle_points(tuple(map(tuple, vertices.tolist())))
 
 
 def _is_axis_aligned_rectangle_points(points: tuple[tuple[int, int], ...]) -> bool:
-    return len({x for x, _ in points}) == 2 and len({y for _, y in points}) == 2
+    if len(set(points)) != 4:
+        return False
+    return (len({x for x, _ in points}) == 2 and len({y for _, y in points}) == 2 and
+            all(x == u or y == v for (x, y), (u, v) in zip(points, points[1:] + points[:1])))
 
 
 def _coverage_twice_area(components: tuple[ClassifiedComponent, ...]) -> int:

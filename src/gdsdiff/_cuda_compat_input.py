@@ -5,14 +5,17 @@ from array import array
 from contextlib import contextmanager
 from dataclasses import dataclass
 from itertools import chain
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from time import perf_counter
 
 import gdstk
 import numpy as np
 
 from .backends.cuda_exact import (
-    CudaExactDiffError, FileEvidence, _JoinedEvidence, _available_host_bytes, run_cuda_resident_diff,
+    CudaExactDiffError, FileEvidence, _JoinedEvidence, _host_work_limit, run_cuda_resident_diff,
 )
+from ._recovery_worker import run_cpu_recovery
 from .config import LayerSpec
 from .extract import _extract_polygon_records_fast_from_range, _extract_polygon_records_serial, _fast_integer_snap_scale
 from .gds_metadata import GdsMetadata, decimal_from_number
@@ -161,12 +164,10 @@ def _packed_size(buffer):
                ("vertices_xy", "polygon_offsets", "layer_ids", "bboxes", "flags", "source_ids"))
 
 
-@contextmanager
-def run_cuda_compat_diff(config, *, diff_gds: bool):
-    if config.path_policy == PathPolicy.REPORT_ONLY:
-        raise ValueError("report-only path policy cannot produce a passing extraction")
-    available = _available_host_bytes()
-    limit = min(config.memory_budget_bytes or available, available) if available else config.memory_budget_bytes or (1 << 63)
+_ARRAYS = ("vertices_xy", "polygon_offsets", "layer_ids", "bboxes", "flags", "source_ids")
+
+
+def _write_compatible_inputs(config, root: Path, limit: int):
     admission = _HostAdmission(limit)
     # GDSTK owns its cell-local allocations. Reserve conservatively before
     # loading them; expanded placements and path copies are never stored here.
@@ -189,15 +190,15 @@ def run_cuda_compat_diff(config, *, diff_gds: bool):
     parse = perf_counter() - start
 
     counts, totals, raw, errors = {}, [0, 0], [0, 0], [0, 0]
-    builder = _JoinedEvidence(limit, admission.require)
-    for layer in sorted(discovered) or [LayerSpec(0, 0)]:
+    retained = 0
+    layers = tuple(sorted(discovered)) or (LayerSpec(0, 0),)
+    for layer in layers:
         start = perf_counter()
-        already_reserved = library_reserve + builder.size
+        already_reserved = library_reserve
         p, p_raw, p_error = _pack(a, layer, old.metadata.unit_m, grid, admission, already_reserved)
         q, q_raw, q_error = _pack(b, layer, new.metadata.unit_m, grid, admission, already_reserved + 2 * _packed_size(p))
         parse += perf_counter() - start
-        remaining = limit - already_reserved - 2 * (_packed_size(p) + _packed_size(q))
-        admission.require(limit - remaining + 1, "GDSTK compatibility buffers")
+        admission.require(already_reserved + 2 * (_packed_size(p) + _packed_size(q)), "GDSTK compatibility buffers")
         if p.polygon_count or q.polygon_count:
             counts[layer] = p.polygon_count, q.polygon_count
         for i, (buf, n, e) in enumerate(((p, p_raw, p_error), (q, q_raw, q_error))):
@@ -205,19 +206,49 @@ def run_cuda_compat_diff(config, *, diff_gds: bool):
             raw[i] += n
             errors[i] = max(errors[i], e)
         del buf
-        with run_cuda_resident_diff(
-            p, q, config.allowed_regions, memory_budget_bytes=config.memory_budget_bytes, total_budget=True,
-            diff_gds=diff_gds, host_limit=remaining,
-        ) as evidence:
-            del p, q
-            builder.append(evidence, library_reserve)
+        for side, buf in enumerate((p, q)):
+            for name in _ARRAYS:
+                array_view = getattr(buf, name)
+                retained += array_view.nbytes + 4096
+                admission.require(retained, "GDSTK packed transfer")
+                np.save(root / f"{layer.layer}-{layer.datatype}-{side}-{name}.npy", array_view, allow_pickle=False)
+        del p, q, buf, array_view
     if config.layers != "all" and not config.allow_empty_selected_layer:
         absent = set(config.layers) - set(counts)
         if absent:
             raise ValueError(f"selected layer(s) absent in both inputs: {', '.join(str(x) for x in sorted(absent))}")
 
-    old_name, new_name = a.name, b.name
-    meta = old.metadata, new.metadata
-    del old, new, a, b
-    evidence = builder.finish(admission.planned)
-    yield FileEvidence(evidence, old_name, new_name, counts, tuple(totals), parse), meta, tuple(raw), tuple(errors)
+    return layers, a.name, b.name, counts, tuple(totals), parse, (old.metadata, new.metadata), tuple(raw), tuple(errors), admission.planned
+
+
+def _read_compatible_layer(root, layer, side, count):
+    packed = {name: np.load(root / f"{layer.layer}-{layer.datatype}-{side}-{name}.npy", mmap_mode="r", allow_pickle=False)
+              for name in _ARRAYS}
+    return PolygonBuffer(**packed, layer_table=LayerTable((layer,) if count else ()))
+
+
+@contextmanager
+def run_cuda_compat_diff(config, *, diff_gds: bool):
+    if config.path_policy == PathPolicy.REPORT_ONLY:
+        raise ValueError("report-only path policy cannot produce a passing extraction")
+    limit = _host_work_limit(config.memory_budget_bytes)
+    with TemporaryDirectory(prefix="gdsdiff-compat-") as directory:
+        root = Path(directory)
+        layers, old, new, counts, totals, parse, meta, raw, errors, planned = run_cpu_recovery(
+            _write_compatible_inputs, config, root, limit, limit=limit,
+        )
+        admission = _HostAdmission(limit)
+        builder = _JoinedEvidence(limit, admission.require)
+        for layer in layers:
+            before, after = counts.get(layer, (0, 0))
+            p, q = (_read_compatible_layer(root, layer, side, count) for side, count in enumerate((before, after)))
+            reserved = _packed_size(p) + _packed_size(q)
+            admission.require(reserved + builder.size + 1, "mapped GDSTK compatibility buffers")
+            with run_cuda_resident_diff(
+                p, q, config.allowed_regions, memory_budget_bytes=config.memory_budget_bytes, total_budget=True,
+                diff_gds=diff_gds, host_limit=limit - reserved - builder.size,
+            ) as evidence:
+                del p, q
+                builder.append(evidence, reserved)
+        evidence = builder.finish(max(planned, admission.planned))
+        yield FileEvidence(evidence, old, new, counts, totals, parse), meta, raw, errors

@@ -80,6 +80,22 @@ def test_verified_sparse_retains_inventory_multiplicity_with_equal_coverage():
     assert not result.inventory.removed
 
 
+def test_sparse_worker_receives_only_proven_closed_contact_context(monkeypatch):
+    outside = [(SHAPES, _rect(i, 30, i + 1, 31)) for i in range(2000)]
+    mask, added = _rect(0, 0, 8, 8), _rect(4, 0, 10, 8)
+    old = _buffer(outside + [(SHAPES, mask)])
+    new = _buffer([(SHAPES, added), (SHAPES, mask)] + outside)
+
+    def verify_transfer(target, contexts, method):
+        assert contexts == ((SHAPES, (mask,), (added, mask)),)
+        return target(contexts, method)
+
+    monkeypatch.setattr(sparse_coverage, "run_cpu_recovery", verify_transfer)
+    result = _run_verified_sparse_exact_oracle(old, new, fill_proof="require", isolate_booleans=True)
+    assert result.inventory.changed_count == 1
+    assert result.exact_result.layers[0].new_minus_old_twice_area == 32
+
+
 def test_missing_gpu_candidate_is_detected_by_vertices_outside_candidate_bounds():
     local = _rect(0, 0, 10, 10)
     a = ((100, 0), (110, 0), (100, 10))

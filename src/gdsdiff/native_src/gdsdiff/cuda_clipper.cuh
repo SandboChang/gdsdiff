@@ -120,7 +120,7 @@ struct Join;
 
 typedef Vector<OutRec*> PolyOutList;
 typedef Vector<Join*> JoinList;
-typedef Vector<IntersectNode*> IntersectList;
+typedef Vector<IntersectNode> IntersectList;
 
 //------------------------------------------------------------------------------
 
@@ -148,12 +148,14 @@ struct IntersectNode {
     TEdge* Edge1;
     TEdge* Edge2;
     IntPoint Pt;
+    unsigned Pass;
 };
 
 struct LocalMinimum {
     cInt Y;
     TEdge* LeftBound;
     TEdge* RightBound;
+    unsigned ReplayRank = 0;
 };
 
 struct OutPt;
@@ -190,6 +192,12 @@ class ClipperBase {
    public:
     __device__ explicit ClipperBase(Workspace& workspace);
     __device__ bool AddPath(const Path& pg, PolyType PolyTyp);
+    __device__ size_t minima_count() const { return m_MinimaList.size(); }
+    __device__ cInt minima_y(size_t i) const { return m_MinimaList[i].Y; }
+    __device__ void rank_minima(size_t first, const unsigned* ranks, size_t count) {
+        if (count != m_MinimaList.size() - first) { workspace_.fail(Status::invalid_sweep); return; }
+        for (size_t i = 0; i < count; ++i) m_MinimaList[first + i].ReplayRank = ranks[i];
+    }
 
    protected:
     __device__ void Reset();
@@ -222,15 +230,32 @@ class Clipper : public ClipperBase {
     __device__ explicit Clipper(Workspace& workspace);
     __device__ bool Execute(ClipType clipType, PolyTree& polytree, PolyFillType subjFillType,
                  PolyFillType clipFillType);
-   protected:
-    __device__ bool ExecuteInternal();
+    __device__ void Start(ClipType clipType, PolyFillType subjFillType, PolyFillType clipFillType);
+    __device__ bool Advance(unsigned scanbeams);
+    __device__ bool Finish(PolyTree& polytree);
+    __device__ void StartShared(ClipType clipType);
+    __device__ bool next_y(cInt& y) const;
+    __device__ void SeedShared(cInt y);
+    __device__ void CollectShared(cInt y);
+    __device__ void FinishSharedBeam(cInt y);
+    __device__ size_t intersections() const { return m_IntersectList.size(); }
+    __device__ const IntersectNode& intersection(size_t i) const { return m_IntersectList[i]; }
+    __device__ void SharedOrderStart() { CopyAELToSEL(); }
+    __device__ bool SharedAdjacent(const IntersectNode& node) const;
+    __device__ void SharedOrderSwap(const IntersectNode& node) { SwapPositionsInSEL(node.Edge1, node.Edge2); }
+    __device__ void ApplyShared(IntersectNode& node) {
+        IntersectEdges(node.Edge1, node.Edge2, node.Pt);
+        SwapPositionsInAEL(node.Edge1, node.Edge2);
+    }
 
    private:
     JoinList m_Joins;
-    JoinList m_GhostJoins;
+    Vector<Join> m_GhostJoins;
     IntersectList m_IntersectList;
     ClipType m_ClipType;
     TEdge* m_SortedEdges;
+    cInt m_TopY = 0;
+    bool m_Sweeping = false;
     PolyFillType m_ClipFillType;
     PolyFillType m_SubjFillType;
     __device__ void SetWindingCount(TEdge& edge);
@@ -287,7 +312,7 @@ static int const Skip = -2;        // edge that would otherwise close a path
 
 struct LocMinSorter {
     __device__ inline bool operator()(const LocalMinimum& locMin1, const LocalMinimum& locMin2) {
-        return locMin2.Y < locMin1.Y;
+        return locMin1.Y == locMin2.Y ? locMin1.ReplayRank < locMin2.ReplayRank : locMin2.Y < locMin1.Y;
     }
 };
 
@@ -1058,7 +1083,7 @@ __device__ void ClipperBase::Reset() {
     m_Scanbeam.clear();
     // reset all edges ...
     for (MinimaList::iterator lm = m_MinimaList.begin(); lm != m_MinimaList.end(); ++lm) {
-        InsertScanbeam(lm->Y);
+        if (lm == m_MinimaList.begin() || lm->Y != lm[-1].Y) InsertScanbeam(lm->Y);
         TEdge* e = lm->LeftBound;
         if (e) {
             e->Curr = e->Bot;
@@ -1214,12 +1239,9 @@ __device__ Clipper::Clipper(Workspace& workspace)
 
 __device__ __noinline__ bool Clipper::Execute(ClipType clipType, PolyTree& polytree, PolyFillType subjFillType,
                       PolyFillType clipFillType) {
-    m_SubjFillType = subjFillType;
-    m_ClipFillType = clipFillType;
-    m_ClipType = clipType;
-    bool succeeded = ExecuteInternal();
-    if (succeeded) BuildResult2(polytree);
-    return succeeded && workspace_.ok();
+    Start(clipType, subjFillType, clipFillType);
+    while (!Advance(4096)) {}
+    return Finish(polytree);
 }
 //------------------------------------------------------------------------------
 
@@ -1235,20 +1257,72 @@ __device__ void Clipper::FixHoleLinkage(OutRec& outrec) {
 }
 //------------------------------------------------------------------------------
 
-__device__ bool Clipper::ExecuteInternal() {
+__device__ void Clipper::Start(ClipType clipType, PolyFillType subjFillType, PolyFillType clipFillType) {
+    m_SubjFillType = subjFillType;
+    m_ClipFillType = clipFillType;
+    m_ClipType = clipType;
     Reset();
     m_SortedEdges = nullptr;
-    cInt botY;
-    if (!PopScanbeam(botY)) return workspace_.ok();
-    cInt topY = botY;
-    InsertLocalMinimaIntoAEL(botY);
-    while (workspace_.ok() && (PopScanbeam(topY) || LocalMinimaPending())) {
+    m_Sweeping = workspace_.ok() && PopScanbeam(m_TopY);
+    if (m_Sweeping) InsertLocalMinimaIntoAEL(m_TopY);
+}
+
+__device__ __noinline__ bool Clipper::Advance(unsigned scanbeams) {
+    while (scanbeams-- && m_Sweeping && workspace_.ok()) {
+        if (!PopScanbeam(m_TopY)) {
+            if (LocalMinimaPending()) workspace_.fail(Status::invalid_sweep);
+            m_Sweeping = false;
+            break;
+        }
         ProcessHorizontals();
         ClearGhostJoins();
-        if (!workspace_.ok() || !ProcessIntersections(topY)) return false;
-        ProcessEdgesAtTopOfScanbeam(topY);
-        InsertLocalMinimaIntoAEL(topY);
+        if (!workspace_.ok() || !ProcessIntersections(m_TopY)) {
+            workspace_.fail(Status::invalid_sweep);
+            break;
+        }
+        ProcessEdgesAtTopOfScanbeam(m_TopY);
+        InsertLocalMinimaIntoAEL(m_TopY);
     }
+    return !workspace_.ok() || !m_Sweeping;
+}
+
+__device__ void Clipper::StartShared(ClipType clipType) {
+    m_SubjFillType = m_ClipFillType = pftNonZero;
+    m_ClipType = clipType;
+    Reset();
+    m_SortedEdges = nullptr;
+    m_Sweeping = false;
+}
+
+__device__ bool Clipper::next_y(cInt& y) const {
+    if (m_Scanbeam.empty()) return false;
+    y = m_Scanbeam.top();
+    return true;
+}
+
+__device__ void Clipper::SeedShared(cInt y) {
+    cInt local;
+    if (next_y(local) && local == y) PopScanbeam(local);
+    InsertLocalMinimaIntoAEL(y);
+}
+
+__device__ __noinline__ void Clipper::CollectShared(cInt y) {
+    cInt local;
+    if (next_y(local) && local == y) PopScanbeam(local);
+    ProcessHorizontals();
+    ClearGhostJoins();
+    if (workspace_.ok()) BuildIntersectList(y);
+}
+
+__device__ __noinline__ void Clipper::FinishSharedBeam(cInt y) {
+    m_IntersectList.clear();
+    m_SortedEdges = nullptr;
+    ProcessEdgesAtTopOfScanbeam(y);
+    InsertLocalMinimaIntoAEL(y);
+}
+
+__device__ bool Clipper::Finish(PolyTree& polytree) {
+    if (m_Sweeping) workspace_.fail(Status::invalid_sweep);
 
     if (workspace_.ok()) {
         // fix orientations ...
@@ -1276,6 +1350,7 @@ __device__ bool Clipper::ExecuteInternal() {
 
     ClearJoins();
     ClearGhostJoins();
+    if (workspace_.ok()) BuildResult2(polytree);
     return workspace_.ok();
 }
 //------------------------------------------------------------------------------
@@ -1576,12 +1651,7 @@ __device__ void Clipper::ClearGhostJoins() {
 
 __device__ void Clipper::AddGhostJoin(OutPt* op, const IntPoint OffPt) {
     if (!op) { workspace_.fail(Status::invalid_sweep); return; }
-    Join* j = workspace_.make<Join>();
-    if (!j) return;
-    j->OutPt1 = op;
-    j->OutPt2 = 0;
-    j->OffPt = OffPt;
-    m_GhostJoins.push_back(j);
+    m_GhostJoins.push_back({op, nullptr, OffPt});
 }
 //------------------------------------------------------------------------------
 
@@ -1625,7 +1695,7 @@ __device__ void Clipper::InsertLocalMinimaIntoAEL(const cInt botY) {
         // if any output polygons share an edge, they'll need joining later ...
         if (Op1 && IsHorizontal(*rb) && m_GhostJoins.size() > 0 && (rb->WindDelta != 0)) {
             for (JoinList::size_type i = 0; i < m_GhostJoins.size(); ++i) {
-                Join* jr = m_GhostJoins[i];
+                const auto* jr = &m_GhostJoins[i];
                 // if the horizontal Rb and a 'ghost' horizontal overlap, then convert
                 // the 'ghost' join to a real join ready for later ...
                 if (HorzSegmentsOverlap(jr->OutPt1->Pt.X, jr->OffPt.X, rb->Bot.X, rb->Top.X))
@@ -2275,6 +2345,7 @@ __device__ void Clipper::BuildIntersectList(const cInt topY) {
 
     // bubblesort ...
     bool isModified;
+    unsigned pass = 0;
     do {
         isModified = false;
         e = m_SortedEdges;
@@ -2284,12 +2355,7 @@ __device__ void Clipper::BuildIntersectList(const cInt topY) {
             if (e->Curr.X > eNext->Curr.X) {
                 IntersectPoint(*e, *eNext, Pt);
                 if (Pt.Y < topY) Pt = IntPoint(TopX(*e, topY), topY);
-                IntersectNode* newNode = workspace_.make<IntersectNode>();
-                if (!newNode) return;
-                newNode->Edge1 = e;
-                newNode->Edge2 = eNext;
-                newNode->Pt = Pt;
-                if (!m_IntersectList.push_back(newNode)) return;
+                if (!m_IntersectList.push_back({e, eNext, Pt, pass})) return;
 
                 SwapPositionsInSEL(e, eNext);
                 isModified = true;
@@ -2300,6 +2366,7 @@ __device__ void Clipper::BuildIntersectList(const cInt topY) {
             e->PrevInSEL->NextInSEL = 0;
         else
             break;
+        ++pass;
     } while (isModified);
     m_SortedEdges = 0;  // important
 }
@@ -2307,7 +2374,7 @@ __device__ void Clipper::BuildIntersectList(const cInt topY) {
 
 __device__ void Clipper::ProcessIntersectList() {
     for (size_t i = 0; i < m_IntersectList.size(); ++i) {
-        IntersectNode* iNode = m_IntersectList[i];
+        IntersectNode* iNode = &m_IntersectList[i];
         {
             IntersectEdges(iNode->Edge1, iNode->Edge2, iNode->Pt);
             SwapPositionsInAEL(iNode->Edge1, iNode->Edge2);
@@ -2318,8 +2385,8 @@ __device__ void Clipper::ProcessIntersectList() {
 }
 //------------------------------------------------------------------------------
 
-__device__ bool IntersectListSort(IntersectNode* node1, IntersectNode* node2) {
-    return node2->Pt.Y < node1->Pt.Y;
+__device__ bool IntersectListSort(const IntersectNode& node1, const IntersectNode& node2) {
+    return node2.Pt.Y < node1.Pt.Y;
 }
 //------------------------------------------------------------------------------
 
@@ -2334,16 +2401,16 @@ __device__ bool Clipper::FixupIntersectionOrder() {
     // so to ensure this the order of intersections may need adjusting ...
     CopyAELToSEL();
     sort(m_IntersectList.begin(), m_IntersectList.end(),
-         [] __device__ (IntersectNode* a, IntersectNode* b) { return IntersectListSort(a, b); });
+         [] __device__ (const IntersectNode& a, const IntersectNode& b) { return IntersectListSort(a, b); });
     size_t cnt = m_IntersectList.size();
     for (size_t i = 0; i < cnt; ++i) {
-        if (!EdgesAdjacent(*m_IntersectList[i])) {
+        if (!EdgesAdjacent(m_IntersectList[i])) {
             size_t j = i + 1;
-            while (j < cnt && !EdgesAdjacent(*m_IntersectList[j])) j++;
+            while (j < cnt && !EdgesAdjacent(m_IntersectList[j])) j++;
             if (j == cnt) return false;
             swap(m_IntersectList[i], m_IntersectList[j]);
         }
-        SwapPositionsInSEL(m_IntersectList[i]->Edge1, m_IntersectList[i]->Edge2);
+        SwapPositionsInSEL(m_IntersectList[i].Edge1, m_IntersectList[i].Edge2);
     }
     return true;
 }
@@ -2997,6 +3064,10 @@ __device__ void Clipper::JoinCommonEdges() {
             FixupFirstLefts3(outRec2, outRec1);
         }
     }
+}
+
+__device__ bool Clipper::SharedAdjacent(const IntersectNode& node) const {
+    return EdgesAdjacent(node);
 }
 
 //------------------------------------------------------------------------------

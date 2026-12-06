@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+import tracemalloc
 
 import gdstk
 import numpy as np
@@ -22,8 +23,10 @@ from gdsdiff.backends.cuda_ctypes import (
 from gdsdiff.backends.metal import MetalExactUnavailable, MetalManhattanRectExactComponentBackend
 from gdsdiff.backends.metal_ctypes import metal_ctypes_available, run_metal_rect_set_exact_fragments
 from gdsdiff.exact_oracle import (
+    DiffFragment,
     ExactLayerTask,
     _ALIGNED_SPARSE_MAX_CHANGED,
+    _cancel_symmetric_direction_fragments,
     _component_task_specs,
     _fragments_from_gdstk,
     _run_aligned_sparse_exact_oracle,
@@ -32,6 +35,19 @@ from gdsdiff.exact_oracle import (
 from gdsdiff.extract import extract_gds_polygons
 from gdsdiff.geometry import FLAG_ZERO_AREA, LayerTable, PolygonBuffer
 from gdsdiff.grid import snap_to_grid
+
+
+def test_large_directional_loop_cancellation_does_not_materialize_all_rotations():
+    points = tuple((i, i % 2) for i in range(4096)) + ((4095, 3), (0, 3))
+    reordered = (points[100:] + points[:100])[::-1]
+    a = DiffFragment(points, (0, 0, 4095, 3), 20475)
+    b = DiffFragment(reordered, a.bbox, a.twice_area)
+    tracemalloc.start()
+    try:
+        assert _cancel_symmetric_direction_fragments((a,), (b,)) == ((), ())
+        assert tracemalloc.get_traced_memory()[1] < 4 << 20
+    finally:
+        tracemalloc.stop()
 
 
 def _buffer(polygons, layer=LayerSpec(1, 0)):
@@ -428,6 +444,15 @@ def test_manhattan_rect_backend_matches_gdstk_for_rectangle_set_component():
     assert actual.layers[0].old_minus_new_twice_area == expected.layers[0].old_minus_new_twice_area
     assert actual.layers[0].new_minus_old_twice_area == expected.layers[0].new_minus_old_twice_area
     assert actual.layers[0].xor_twice_area == expected.layers[0].xor_twice_area
+
+
+def test_rectangle_set_rejects_an_unbounded_cell_grid():
+    points = tuple(
+        ((2 * i, 2 * i), (2 * i + 1, 2 * i), (2 * i + 1, 2 * i + 1), (2 * i, 2 * i + 1))
+        for i in range(513)
+    )
+    with pytest.raises(UnsupportedExactComponent, match="bounded cell budget"):
+        ManhattanRectExactComponentBackend().compare_components((ExactLayerTask(LayerSpec(1, 0), 1, points, ()),))
 
 
 def test_cuda_rect_set_exact_fragments_kernel_matches_expected_area():

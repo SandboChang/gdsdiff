@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+from array import array
 from dataclasses import dataclass
 from decimal import Decimal
 from fractions import Fraction
@@ -23,6 +24,8 @@ _WORKER_SELECTED_LAYERS = None
 _WORKER_GRID = None
 _WORKER_UNIT = None
 _WORKER_FAST_SCALE = None
+_NORMALIZATION_BATCH_VERTICES = 65536
+_NORMALIZATION_BATCH_RECORDS = 4096
 
 
 @dataclass(frozen=True)
@@ -70,47 +73,106 @@ def extract_gds_polygons(
     grid = decimal_from_number(meters_per_dbu) if meters_per_dbu is not None else decimal_from_number(lib.precision)
     unit = decimal_from_number(lib.unit)
     raw_polygons = top.get_polygons(apply_repetitions=True, include_paths=True)
+    top_name = top.name
+    del top, lib
     selected_layers = _selected_layer_set(layers, raw_polygons)
+    buffer, stats = _pack_gdstk_polygons(raw_polygons, selected_layers, grid, unit)
+    return ExtractionResult(path=path, top_name=top_name, buffer=buffer, stats=stats)
+
+
+def _pack_gdstk_polygons(raw_polygons, selected_layers, grid, unit) -> tuple[PolygonBuffer, ExtractionStats]:
+    """Consume GDSTK's copies while packing, without retaining Python vertices."""
+    raw_count = len(raw_polygons)
     layer_table = LayerTable(tuple(sorted(selected_layers)))
     layer_index = layer_table.index_by_layer
-
-    records, max_error = _extract_polygon_records(raw_polygons, selected_layers, grid, unit)
-
-    all_vertices: list[tuple[int, int]] = []
-    offsets: list[int] = [0]
-    layer_ids: list[int] = []
-    bboxes: list[tuple[int, int, int, int]] = []
-    flags: list[int] = []
-    source_ids: list[int] = []
-
-    for source_id, spec, normalized, bbox, polygon_flag in records:
-        all_vertices.extend(normalized)
-        offsets.append(len(all_vertices))
-        layer_ids.append(layer_index[spec])
-        bboxes.append(bbox)
-        flags.append(polygon_flag)
-        source_ids.append(source_id)
+    tags = {(spec.layer, spec.datatype): index for spec, index in layer_index.items()}
+    scale = _fast_integer_snap_scale(unit, grid)
+    vertices, offsets, bboxes = array("q"), array("Q", [0]), array("q")
+    layer_ids, flags, source_ids = array("I"), array("I"), array("Q")
+    max_error = Decimal(0)
+    raw_polygons.reverse()
+    while raw_polygons:
+        batch, lengths, ids, sources = [], [], [], []
+        count = 0
+        while raw_polygons and len(batch) < _NORMALIZATION_BATCH_RECORDS and count < _NORMALIZATION_BATCH_VERTICES:
+            source = raw_count - len(raw_polygons)
+            polygon = raw_polygons.pop()
+            tag = tags.get((polygon.layer, polygon.datatype))
+            if tag is not None and polygon.size:
+                batch.append(polygon.points if scale is not None else polygon)
+                lengths.append(polygon.size)
+                count += polygon.size
+                ids.append(tag)
+                sources.append(source)
+        if not batch:
+            continue
+        if scale is None:
+            records, error = _extract_polygon_records_serial(batch, selected_layers, grid, unit)
+            for local, spec, points, bbox, flag in records:
+                vertices.extend(value for point in points for value in point)
+                offsets.append(len(vertices) // 2)
+                bboxes.extend(bbox)
+                flags.append(flag)
+                layer_ids.append(layer_index[spec])
+                source_ids.append(sources[local])
+        else:
+            points, ends, boxes, zero_flags, error = _normalize_integer_batch(batch, lengths, scale)
+            ends += len(vertices) // 2
+            for out, data in ((vertices, points), (offsets, ends), (bboxes, boxes), (flags, zero_flags)):
+                out.frombytes(memoryview(data).cast("B"))
+            layer_ids.extend(ids)
+            source_ids.extend(sources)
+        max_error = max(max_error, error)
 
     buffer = PolygonBuffer(
-        vertices_xy=np.asarray(all_vertices, dtype=np.int64).reshape((-1, 2)),
-        polygon_offsets=np.asarray(offsets, dtype=np.uint64),
-        layer_ids=np.asarray(layer_ids, dtype=np.uint32),
-        bboxes=np.asarray(bboxes, dtype=np.int64).reshape((-1, 4)),
-        flags=np.asarray(flags, dtype=np.uint32),
-        source_ids=np.asarray(source_ids, dtype=np.uint64),
+        vertices_xy=np.frombuffer(vertices, dtype=np.int64).reshape((-1, 2)),
+        polygon_offsets=np.frombuffer(offsets, dtype=np.uint64),
+        layer_ids=np.frombuffer(layer_ids, dtype=np.uint32),
+        bboxes=np.frombuffer(bboxes, dtype=np.int64).reshape((-1, 4)),
+        flags=np.frombuffer(flags, dtype=np.uint32),
+        source_ids=np.frombuffer(source_ids, dtype=np.uint64),
         layer_table=layer_table,
     )
-    return ExtractionResult(
-        path=path,
-        top_name=top.name,
-        buffer=buffer,
-        stats=ExtractionStats(
-            raw_polygon_count=len(raw_polygons),
-            kept_polygon_count=buffer.polygon_count,
-            vertex_count=buffer.vertex_count,
-            max_snap_error_dbu=max_error,
-        ),
-    )
+    return buffer, ExtractionStats(raw_count, buffer.polygon_count, buffer.vertex_count, max_error)
+
+
+def _normalize_integer_batch(batch, lengths, scale):
+    ends = np.cumsum(lengths, dtype=np.intp)
+    starts = ends - lengths
+    scaled = np.concatenate(batch) * float(scale)
+    rounded = _round_half_away_from_zero(scaled)
+    if not np.isfinite(rounded).all() or np.max(np.abs(rounded)) > DEFAULT_COORDINATE_SAFETY_LIMIT:
+        raise OverflowError("coordinate exceeds configured safety limit")
+    error = Decimal(str(float(np.max(np.abs(scaled - rounded)))))
+    points = rounded.astype(np.int64)
+
+    keep = np.empty(len(points), dtype=bool)
+    keep[1:] = np.any(points[1:] != points[:-1], axis=1)
+    keep[starts] = True
+    sizes = np.add.reduceat(keep, starts, dtype=np.intp)
+    points = points[keep]
+    ends = np.cumsum(sizes, dtype=np.intp)
+    closes = (sizes > 1) & np.all(points[ends - 1] == points[ends - sizes], axis=1)
+    if np.any(closes):
+        keep = np.ones(len(points), dtype=bool)
+        keep[ends[closes] - 1] = False
+        points = points[keep]
+        sizes -= closes
+        ends = np.cumsum(sizes, dtype=np.intp)
+    starts = ends - sizes
+    x, y = points.T
+    boxes = np.column_stack((np.minimum.reduceat(x, starts), np.minimum.reduceat(y, starts),
+                             np.maximum.reduceat(x, starts), np.maximum.reduceat(y, starts)))
+
+    # A nonzero shoelace sum modulo 2**64 proves nonzero area. Only zero
+    # residues need exact arithmetic (including degenerate polygons).
+    following = np.roll(points, -1, axis=0)
+    following[ends - 1] = points[starts]
+    cross = x * following[:, 1] - y * following[:, 0]
+    flags = np.zeros(len(starts), dtype=np.uint32)
+    for i in np.flatnonzero(np.add.reduceat(cross, starts, dtype=np.int64) == 0):
+        flags[i] = polygon_flags(tuple(map(tuple, points[starts[i]:ends[i]].tolist())))
+    return points, ends.astype(np.uint64), boxes, flags, error
 
 
 def _selected_layer_set(layers, raw_polygons: list[gdstk.Polygon]) -> set[LayerSpec]:

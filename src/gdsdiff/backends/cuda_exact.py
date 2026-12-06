@@ -83,6 +83,19 @@ class _MemoryStats(C.Structure):
                 for name, _ in self._fields_}
 
 
+class _RecoveryScope(C.Structure):
+    _fields_ = [("box", _Box), ("vertices", C.c_uint64), ("workspace", C.c_uint64),
+                *((name, C.c_uint) for name in ("records", "layer", "direction", "reason"))]
+
+    def to_dict(self):
+        if not self.reason:
+            return None
+        return {"bbox_dbu": self.box.tuple(), "vertices": self.vertices, "workspace_bytes": self.workspace,
+                "records": self.records, "layer_index": self.layer,
+                "direction": ("before-only", "after-only")[self.direction] if self.direction < 2 else None,
+                "reason_code": self.reason}
+
+
 class _ResidentStats(C.Structure):
     _fields_ = [
         *((name, C.c_double) for name in ("input_s", "inventory_s", "context_s", "coverage_s", "policy_s",
@@ -93,13 +106,33 @@ class _ResidentStats(C.Structure):
                                         "policy_tasks", "holes", "invalid_task", "status", "orthogonal_groups",
                                         "diagonal_groups", "mixed_diagonal_groups", "policy_contained",
                                         "cleanup_status", "sensitive_layers")),
-        *((name, C.c_uint64) for name in ("paired_cells", "paired_shapes", "proof_batches")),
+        *((name, C.c_uint64) for name in ("paired_cells", "paired_shapes", "proof_batches",
+                                         "replay_bands", "replay_identical_bands", "replay_largest_vertices",
+                                         "replay_largest_workspace", "sparse_declined_groups", "sparse_fractional_groups")),
+        ("sparse_witness", _RecoveryScope), ("replay_failure", _RecoveryScope),
         ("device_memory", _MemoryStats), ("host_memory", _MemoryStats),
     ]
 
-    def to_dict(self) -> dict[str, object]:
-        return {name: getattr(self, name).to_dict() if kind is _MemoryStats else getattr(self, name)
-                for name, kind in self._fields_}
+    def to_dict(self, *, layer_keys=False, layers=()) -> dict[str, object]:
+        result = {name: getattr(self, name).to_dict() if kind in {_MemoryStats, _RecoveryScope} else getattr(self, name)
+                  for name, kind in self._fields_}
+        for field in ("sparse_witness", "replay_failure"):
+            if scope := result[field]:
+                reasons = (
+                    ("ok", "invalid-input", "split-budget", "arc-budget", "diagonal", "off-grid",
+                     "boundary-topology", "winding", "hole-bridge", "fractional-crossing")
+                    if field == "sparse_witness" else
+                    ("ok", "workspace-exhausted", "coordinate-range", "invalid-sweep", "hole-link", "output-exhausted")
+                )
+                code = scope["reason_code"]
+                scope["reason"] = reasons[code] if code < len(reasons) else "unknown"
+                index = scope["layer_index"]
+                if layer_keys:
+                    scope.update(layer=index >> 16, datatype=index & 0xffff)
+                    del scope["layer_index"]
+                elif index < len(layers):
+                    scope.update(layer=layers[index].layer, datatype=layers[index].datatype)
+        return result
 
 
 class _ResidentResult(C.Structure):
@@ -175,7 +208,7 @@ class ResidentEvidence:
 
     @property
     def stats(self) -> dict[str, object]:
-        return self.summary_stats if self.summary_stats is not None else self.result.stats.to_dict()
+        return self.summary_stats if self.summary_stats is not None else self.result.stats.to_dict(layers=self.layers)
 
     def geometry(self, packet: _SweepResult, *, packed: bool = False) -> Iterator[tuple[LayerSpec, int, DiffFragment]]:
         from ..exact_oracle import DiffFragment
@@ -222,11 +255,42 @@ def _allowances(allowed_regions, indices):
 
 
 def _available_host_bytes() -> int:
+    candidates = []
     try:
         available = os.sysconf("SC_AVPHYS_PAGES") * os.sysconf("SC_PAGE_SIZE")
     except (AttributeError, OSError, ValueError):
-        available = 0
-    return max(0, available)
+        pass
+    else:
+        if available >= 0:
+            candidates.append(available)
+    if os.path.isfile("/proc/self/cgroup"):
+        try:
+            data = Path("/proc/self/cgroup").read_text()
+            path = next((line.split(":", 2)[-1] for line in data.splitlines() if line.startswith("0::")), None)
+            if path is not None:
+                root = Path("/sys/fs/cgroup")
+                bound = root / path.lstrip("/")
+                while bound == root or root in bound.parents:
+                    limit_file = bound / "memory.max"
+                    if limit_file.exists():
+                        limit = limit_file.read_text().strip()
+                        if limit != "max":
+                            remaining = int(limit) - int((bound / "memory.current").read_text())
+                            candidates.append(max(0, remaining))
+                    if bound == root:
+                        break
+                    bound = bound.parent
+        except (OSError, ValueError):
+            pass
+    return min(candidates, default=0)
+
+
+def _host_work_limit(requested: int | None) -> int:
+    free = _available_host_bytes()
+    if not free:
+        raise CudaExactDiffError("No bounded host allocation limit is available", {})
+    usable = free - free // 8
+    return min(requested, usable) if requested else usable
 
 
 @dataclass(frozen=True)
@@ -250,8 +314,7 @@ def run_cuda_file_diff(config: CompareConfig, *, diff_gds: bool = False) -> Iter
     native_masks = _allowances(config.allowed_regions, regions)
     keys = (C.c_uint * len(selected))(*selected)
     budget = config.memory_budget_bytes or 0
-    available_host = _available_host_bytes()
-    host_limit = min(budget, available_host) if budget and available_host else budget or available_host
+    host_limit = _host_work_limit(budget)
     result = _FileResult()
     library = _library()
     try:
@@ -264,11 +327,13 @@ def run_cuda_file_diff(config: CompareConfig, *, diff_gds: bool = False) -> Iter
         if status:
             message = library.gds_cuda_exact_last_error()
             error = CudaInputNeedsGdstk if status == 2 else CudaExactDiffError
-            raise error(message.decode("utf-8") if message else "bounded CUDA comparison failed", result.geometry.stats.to_dict())
+            raise error(message.decode("utf-8") if message else "bounded CUDA comparison failed",
+                        result.geometry.stats.to_dict(layer_keys=True))
         rows = tuple(result.layers[i] for i in range(result.layer_count))
         layers = tuple(LayerSpec(row.key >> 16, row.key & 0xffff) for row in rows)
         yield FileEvidence(
-            ResidentEvidence(layers, result.geometry), result.old_top.decode(), result.new_top.decode(),
+            ResidentEvidence(layers, result.geometry, result.geometry.stats.to_dict(layer_keys=True)),
+            result.old_top.decode(), result.new_top.decode(),
             {layer: (row.old_count, row.new_count) for layer, row in zip(layers, rows, strict=True)},
             (sum(row.old_vertices for row in rows), sum(row.new_vertices for row in rows)), result.ingest_s,
         )
@@ -282,6 +347,10 @@ def run_cuda_resident_diff(
     *, memory_budget_bytes: int | None = None, diff_gds: bool = False, total_budget: bool = False,
     host_limit: int | None = None,
 ) -> Iterator[ResidentEvidence]:
+    requested = memory_budget_bytes if total_budget else None
+    host_limit = min(host_limit, _host_work_limit(requested)) if host_limit is not None else _host_work_limit(requested)
+    if host_limit <= 0:
+        raise CudaExactDiffError("No host budget remains for resident comparison", {})
     layers = tuple(sorted(set(old.layer_table.layers) | set(new.layer_table.layers)))
     indices = {layer: i for i, layer in enumerate(layers)}
     # The packed parser already emits contiguous DBU arrays. Keep their NumPy
@@ -308,7 +377,8 @@ def run_cuda_resident_diff(
                                             C.byref(result))
         if status:
             message = library.gds_cuda_exact_last_error()
-            raise CudaExactDiffError(message.decode("utf-8") if message else "CUDA exact diff failed", result.stats.to_dict())
+            raise CudaExactDiffError(message.decode("utf-8") if message else "CUDA exact diff failed",
+                                     result.stats.to_dict(layers=layers))
         del a, b, old, new
         yield ResidentEvidence(layers, result)
     finally:
@@ -346,7 +416,9 @@ class _JoinedEvidence:
             elif name == "host_memory":
                 self.peak = max(self.peak, self.size + stats[name]["peak_live_bytes"])
                 self.stats[name]["allocated_total_bytes"] += stats[name]["allocated_total_bytes"]
-            elif name in ("sparse_decline", "invalid_task", "status", "cleanup_status"):
+            elif name.startswith("replay_largest_"):
+                self.stats[name] = max(self.stats[name], stats[name])
+            elif name in ("sparse_decline", "invalid_task", "status", "cleanup_status", "sparse_witness", "replay_failure"):
                 self.stats[name] = stats[name] or self.stats[name]
             else:
                 self.stats[name] += stats[name]
@@ -466,7 +538,7 @@ def _build_contract() -> tuple[tuple[str, ...], tuple[Path, ...]]:
     sources = tuple(source_dir / name for name in (
         "cuda_exact.cu", "cuda_exact_geometry.cuh", "cuda_exact_records.cuh", "cuda_exact_context.cuh",
         "cuda_orthogonal.cuh", "cuda_clipper.cuh", "cuda_clipper_workspace.cuh", "cuda_exact_artifacts.hpp",
-        "cuda_exact_fracture.cuh", "cuda_exact_hierarchy.hpp",
+        "cuda_exact_fracture.cuh", "cuda_exact_hierarchy.hpp", "cuda_exact_replay.hpp",
     )) + (source_dir.parent / "gds_hierarchical_input.hpp",)
     return flags, sources
 
