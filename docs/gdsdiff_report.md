@@ -45,7 +45,9 @@ the exact disk-backed proof, which can keep zero-pitch repetitions symbolic.
 `changed_records` is the complete inventory delta, and `context_records` and
 `context_vertices` describe the geometry retained for coverage. `worker`
 contains the enforced `address_space_limit_bytes` on Linux/macOS or
-`commit_limit_bytes` on Windows, and measured RSS when available;
+`commit_limit_bytes` on Windows, and measured RSS when available. When
+macOS needs to account for startup reservations, the limit on additional
+address space is also reported as `address_space_growth_limit_bytes`.
 `index_accounted_bytes` is a working allocation estimate, not an RSS reading.
 If the path is declined, check `decline_reason` and the final engine. A failed
 GPU attempt may have an earlier, separate RAM peak before CPU fallback begins.

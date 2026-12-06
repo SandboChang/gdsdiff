@@ -113,6 +113,16 @@ def _windows_commit_limit(cap: int) -> None:
 
 
 def peak_rss_bytes() -> int | None:
+    if sys.platform == "linux":
+        # getrusage can include a launcher's pre-exec high-water mark.
+        try:
+            with Path("/proc/self/status").open("rb") as status:
+                for line in status:
+                    if line.startswith(b"VmHWM:"):
+                        return int(line.split()[1]) * 1024
+        except (OSError, ValueError):
+            pass
+        return None
     if sys.platform != "win32":
         from resource import RUSAGE_SELF, getrusage
 
@@ -132,17 +142,57 @@ def peak_rss_bytes() -> int | None:
     return info.peak_working_set if query(kernel.GetCurrentProcess(), C.byref(info), C.sizeof(info)) else None
 
 
-def _limit_process(cap: int) -> None:
+def _darwin_address_limit(cap: int, resource) -> int:
+    kind = resource.RLIMIT_AS
+    soft, hard = resource.getrlimit(kind)
+    maximum = next((value for value in (soft, hard) if value != resource.RLIM_INFINITY), None)
+    if maximum is not None and maximum <= cap:
+        return maximum
+
+    def accepts(limit: int) -> bool:
+        try:
+            resource.setrlimit(kind, (limit, hard))
+        except ValueError:
+            return False
+        resource.setrlimit(kind, (soft, hard))
+        return True
+
+    if accepts(cap):
+        return cap
+
+    # Darwin refuses RLIMIT_AS below the already-mapped size, which can include
+    # large virtual reservations. Find a lower bound without touching pages,
+    # then allow at most cap additional bytes beyond the bootstrap mappings.
+    step = 1 << 20
+    floor = cap // step
+    ceiling = (maximum if maximum is not None else 1 << 48) // step
+    high = min(ceiling, max(floor + 1, floor * 2))
+    while not accepts(high * step):
+        if high == ceiling:
+            raise OSError("cannot determine the macOS worker's initial address-space size")
+        floor, high = high, min(ceiling, high * 2)
+    while high - floor > 1:
+        mid = (floor + high) // 2
+        if accepts(mid * step):
+            high = mid
+        else:
+            floor = mid
+    limit = floor * step + cap
+    return min(maximum, limit) if maximum is not None else limit
+
+
+def _limit_process(cap: int) -> int | None:
     if sys.platform == "win32":
         _windows_commit_limit(cap)
-        return
+        return None
 
     import errno
     import mmap
     import resource
 
-    resource.setrlimit(resource.RLIMIT_AS, (cap, cap))
-    if resource.getrlimit(resource.RLIMIT_AS) != (cap, cap):
+    limit = _darwin_address_limit(cap, resource) if sys.platform == "darwin" else cap
+    resource.setrlimit(resource.RLIMIT_AS, (limit, limit))
+    if resource.getrlimit(resource.RLIMIT_AS) != (limit, limit):
         raise OSError("could not set the worker address-space limit")
     try:
         probe = mmap.mmap(-1, cap + mmap.PAGESIZE)
@@ -152,13 +202,15 @@ def _limit_process(cap: int) -> None:
     else:
         probe.close()
         raise OSError("the worker address-space limit was not enforced")
+    return limit
 
 
 if __name__ == "__main__":
     try:
-        _limit_process(int(sys.argv[1]))
-    except (AttributeError, OSError, ValueError):
+        address_limit = _limit_process(int(sys.argv[1]))
+    except (AttributeError, OSError, ValueError) as exc:
+        print(exc, file=sys.stderr)
         sys.exit(71)
     from gdsdiff._recovery_worker import _serve
 
-    _serve(*sys.argv[2:])
+    _serve(address_limit, *sys.argv[2:])

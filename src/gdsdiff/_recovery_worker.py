@@ -70,23 +70,35 @@ def run_cpu_recovery(target, *args, limit: int | None = None, worker_memory: dic
             pickle.Pickler(request, protocol=5, buffer_callback=store).dump((args, kwargs))
         with (root / "regions").open("wb") as stream:
             pickle.dump(regions, _LimitedWrite(stream, cap // _RESULT_EXPANSION), protocol=5)
-        process = subprocess.run(
-            [sys.executable, "-B", str(_BOOTSTRAP), str(cap), directory,
-             target.__module__, target.__name__, str(cap // _RESULT_EXPANSION)],
-            env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False,
-        )
+        # Windows treats NUL as a TTY, which suppresses checked GDSTK stderr
+        # capture. Use a regular temporary file for the worker's diagnostics.
+        with (root / "stderr").open("w+b") as stderr:
+            process = subprocess.run(
+                [sys.executable, "-B", str(_BOOTSTRAP), str(cap), directory,
+                 target.__module__, target.__name__, str(cap // _RESULT_EXPANSION)],
+                env=env, stdout=subprocess.DEVNULL, stderr=stderr, check=False,
+            )
+            startup_error = ""
+            if process.returncode == 71:
+                stderr.seek(0)
+                startup_error = stderr.read(512).decode(errors="replace").strip()
         response = root / "response"
         if worker_memory is not None:
             worker_memory["exit_code"] = process.returncode
         if process.returncode or not response.is_file():
-            raise RecoveryResourceError(f"bounded CPU recovery did not complete (worker exit {process.returncode})")
+            detail = f": {startup_error}" if startup_error else ""
+            raise RecoveryResourceError(f"bounded CPU recovery did not complete (worker exit {process.returncode}){detail}")
         if response.stat().st_size > cap // _RESULT_EXPANSION:
             raise RecoveryResourceError("CPU recovery evidence exceeds its host transfer allowance")
         with response.open("rb") as stream:
-            status, value, attempts, rss = pickle.load(stream)
+            status, value, attempts, rss, address_limit = pickle.load(stream)
         if worker_memory is not None:
-            limit_name = "commit_limit_bytes" if sys.platform == "win32" else "address_space_limit_bytes"
-            worker_memory[limit_name] = cap
+            if address_limit is None:
+                worker_memory["commit_limit_bytes"] = cap
+            else:
+                worker_memory["address_space_limit_bytes"] = address_limit
+                if address_limit > cap:
+                    worker_memory["address_space_growth_limit_bytes"] = cap
             if rss is not None:
                 worker_memory["host_peak_rss_bytes"] = rss
         from ._boolean_evidence import _CURRENT_DIAGNOSTICS
@@ -108,7 +120,7 @@ def run_cpu_recovery(target, *args, limit: int | None = None, worker_memory: dic
         return value
 
 
-def _serve(directory: str, module: str, name: str, transfer_limit: str) -> None:
+def _serve(address_limit: int | None, directory: str, module: str, name: str, transfer_limit: str) -> None:
     global _IN_WORKER
     _IN_WORKER = True
 
@@ -132,7 +144,7 @@ def _serve(directory: str, module: str, name: str, transfer_limit: str) -> None:
                 args, kwargs = pickle.load(stream, buffers=buffers)
                 result = target(*args, **kwargs)
             with (root / "response").open("wb") as stream:
-                pickle.dump(("complete", result, diagnostics.attempts, peak_rss_bytes()),
+                pickle.dump(("complete", result, diagnostics.attempts, peak_rss_bytes(), address_limit),
                             _LimitedWrite(stream, int(transfer_limit)), protocol=5)
         except Exception as exc:
             if isinstance(exc, _BooleanEvidenceError):
@@ -142,5 +154,5 @@ def _serve(directory: str, module: str, name: str, transfer_limit: str) -> None:
             if isinstance(exc, _BooleanEvidenceError):
                 status = "boolean"
             with (root / "response").open("wb") as stream:
-                pickle.dump((status, str(exc)[:4096] or type(exc).__name__, diagnostics.attempts, peak_rss_bytes()),
+                pickle.dump((status, str(exc)[:4096] or type(exc).__name__, diagnostics.attempts, peak_rss_bytes(), address_limit),
                             _LimitedWrite(stream, int(transfer_limit)))
