@@ -185,6 +185,10 @@ def test_cpu_cli_fails_closed_on_a_boolean_warning(tmp_path, monkeypatch, capsys
         warnings.warn("Error in boolean operation.", RuntimeWarning)
         return []
 
+    from gdsdiff import api
+
+    # The injected GDSTK operation exists only in this interpreter.
+    monkeypatch.setattr(api, "_isolated_cpu_job", api._cpu_job)
     monkeypatch.setattr(gdstk, "boolean", partial)
     output = tmp_path / "diff"
     assert main([*inputs, "--backend", "cpu", "--evidence-engine", "gdstk-oracle", "--output-dir", str(output)]) == 2

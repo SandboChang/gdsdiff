@@ -87,6 +87,8 @@ struct Reference {
     Placement local;
     Point dc{}, dr{};
     unsigned child = UINT32_MAX, columns = 1, rows = 1;
+    // A template proof applies only along a chain of paired occurrences.
+    bool paired = false;
 
     Placement at(unsigned column, unsigned row) const {
         auto instance = local;
@@ -132,22 +134,40 @@ struct Cell {
 
 class File {
     struct Close { void operator()(std::FILE* p) const { if (p) std::fclose(p); } };
+    struct ReleaseBytes {
+        std::pmr::memory_resource* memory;
+        std::size_t size = 0;
+        void operator()(unsigned char* p) const { memory->deallocate(p,size,alignof(unsigned char)); }
+    };
     std::unique_ptr<std::FILE, Close> file_;
+    std::unique_ptr<unsigned char, ReleaseBytes> resident_;
     std::pmr::vector<unsigned char> buffer_;
     struct stat stamp_{};
     std::uint64_t start_ = 0;
     size_t count_ = 0;
 
 public:
-    File(const char* path, std::pmr::memory_resource* memory, size_t buffer_size)
-        : file_(std::fopen(path, "rb")), buffer_(memory) {
+    File(const char* path, std::pmr::memory_resource* memory, size_t buffer_size, std::uint64_t resident_limit = 0)
+        : file_(std::fopen(path, "rb")), resident_(nullptr,ReleaseBytes{memory}), buffer_(memory) {
         if (!file_ || fstat(fileno(file_.get()), &stamp_) || stamp_.st_size < 0)
             throw std::runtime_error("unable to open or stat GDS input");
         std::setvbuf(file_.get(), nullptr, _IONBF, 0);
-        buffer_.resize(std::max<std::size_t>(65536, buffer_size));
+        if (size() > buffer_size && size() <= resident_limit && size() <= SIZE_MAX) {
+            resident_.get_deleter().size = std::size_t(size());
+            resident_.reset(static_cast<unsigned char*>(memory->allocate(std::size_t(size()),alignof(unsigned char))));
+            if (std::fread(resident_.get(),1,std::size_t(size()),file_.get()) != size())
+                throw std::runtime_error("unable to read admitted GDS input");
+            verify_unchanged();
+        } else buffer_.resize(std::max<std::size_t>(65536, buffer_size));
     }
 
     std::uint64_t size() const { return stamp_.st_size; }
+    bool resident() const { return bool(resident_); }
+    const unsigned char* resident_data() const { return resident_.get(); }
+
+    // The owner of the admitted memory resource transfers its allocation
+    // to a result with the same lifetime accounting as other evidence.
+    unsigned char* take_resident() { return resident_.release(); }
 
     void verify_unchanged() const {
         struct stat now{};
@@ -158,8 +178,10 @@ public:
     }
 
     const unsigned char* read(std::uint64_t offset, std::size_t length) {
-        if (offset > size() || length > size() - offset || length > buffer_.size())
+        if (offset > size() || length > size() - offset)
             throw std::runtime_error("invalid GDS record bounds");
+        if (resident_) return resident_.get()+offset;
+        if (length > buffer_.size()) throw std::runtime_error("invalid GDS record bounds");
         if (offset >= start_ && offset - start_ <= count_ && length <= count_ - (offset - start_))
             return buffer_.data() + (offset - start_);
         start_ = offset;
@@ -363,12 +385,17 @@ class Source {
         if (cell.state == 2) return;
         cell.state = 1;
         auto& summaries = residual_only ? cell.residual : cell.layers;
-        for (const auto& shape : cell.shapes)
-            if (!residual_only || !shape.paired) summaries[shape.layer].add(widen(shape.box), 1, shape.points);
+        Bounds* run = nullptr;
+        Layer layer = 0;
+        for (const auto& shape : cell.shapes) {
+            if (residual_only && shape.paired) continue;
+            if (!run || shape.layer != layer) run = &summaries[layer = shape.layer];
+            run->add(widen(shape.box), 1, shape.points);
+        }
         for (const auto& ref : cell.refs) {
             summarize(ref.child, residual_only, depth + 1);
             const auto& child = cells[ref.child];
-            for (const auto& [layer, range] : (residual_only ? child.residual : child.layers)) {
+            for (const auto& [layer, range] : (residual_only && ref.paired ? child.residual : child.layers)) {
                 auto box = ref.at(0, 0).bounds(range.box);
                 box = unite(box, ref.at(0, ref.rows - 1).bounds(range.box));
                 box = unite(box, ref.at(ref.columns - 1, 0).bounds(range.box));
@@ -402,7 +429,7 @@ class Source {
             if (shape.layer == layer && (!residual || !shape.paired)) instances(instances, depth, {}, shape);
         for (const auto& ref : cell.refs) {
             chain[depth] = &ref;
-            visit_repeated(ref.child, outer, layer, residual, query, emit, chain, depth + 1);
+            visit_repeated(ref.child, outer, layer, residual && ref.paired, query, emit, chain, depth + 1);
         }
     }
 
@@ -411,8 +438,8 @@ public:
     std::pmr::vector<Cell> cells;
 
     Source(const char* path, const Layer* selected, unsigned count, std::pmr::memory_resource* memory,
-           size_t io_buffer)
-        : memory_(memory), names_(memory), file(path, memory, io_buffer), cells(memory) {
+           size_t io_buffer, std::uint64_t resident_limit = 0)
+        : memory_(memory), names_(memory), file(path, memory, io_buffer, resident_limit), cells(memory) {
         scan(selected, count);
     }
 
@@ -455,11 +482,12 @@ public:
             if (query(box)) emit(shape, place, box);
         }
         for (const auto& ref : cell.refs) {
-            const auto& child_ranges = residual ? cells[ref.child].residual : cells[ref.child].layers;
+            const bool child_residual = residual && ref.paired;
+            const auto& child_ranges = child_residual ? cells[ref.child].residual : cells[ref.child].layers;
             const auto found = child_ranges.find(layer);
             if (found == child_ranges.end()) continue;
             if (ref.columns == 1 && ref.rows == 1) {
-                visit(ref.child, place.compose(ref.local), layer, residual, query, emit);
+                visit(ref.child, place.compose(ref.local), layer, child_residual, query, emit);
                 continue;
             }
             auto box = ref.at(0, 0).bounds(found->second.box);
@@ -470,7 +498,7 @@ public:
             // GDSTK orders a child's polygons before the copies of each
             // polygon. Preserve that order without allocating any copy list.
             const Reference* chain[1024] = {&ref};
-            visit_repeated(ref.child, place, layer, residual, query, emit, chain, 1);
+            visit_repeated(ref.child, place, layer, child_residual, query, emit, chain, 1);
         }
     }
 };

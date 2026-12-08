@@ -5,7 +5,7 @@ from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Iterable, Literal
 
-from .semantics import Backend, DifferenceDirection, EvidenceEngine, FailurePolicy, PathPolicy
+from .semantics import Backend, CoverageConvention, DifferenceDirection, EvidenceEngine, FailurePolicy, PathPolicy
 
 LayerSelector = Literal["all"] | tuple["LayerSpec", ...]
 
@@ -200,6 +200,7 @@ class CompareConfig:
     memory_budget_bytes: int | None = None
     geometry_cache_dir: Path | str | None = None
     require_gpu_diff: bool = False
+    coverage_convention: CoverageConvention | str = CoverageConvention.AUTO
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "old_path", Path(self.old_path))
@@ -226,6 +227,15 @@ class CompareConfig:
             raise ValueError("require_gpu_diff needs backend='cuda' or 'auto'")
         object.__setattr__(self, "backend", backend)
         object.__setattr__(self, "evidence_engine", EvidenceEngine.coerce(self.evidence_engine))
+        convention = CoverageConvention.coerce(self.coverage_convention)
+        object.__setattr__(self, "coverage_convention", convention)
+        if convention == CoverageConvention.EXACT_RATIONAL:
+            if self.evidence_engine == EvidenceEngine.GDSTK_ORACLE:
+                raise ValueError("exact-rational coverage cannot use the rounded GDSTK Boolean oracle")
+            if backend == Backend.METAL:
+                raise ValueError("exact-rational coverage is not available on Metal")
+            if self.geometry_cache_dir is not None:
+                raise ValueError("exact-rational coverage cannot use geometry_cache_dir")
         if self.require_gpu_diff and self.evidence_engine == EvidenceEngine.GDSTK_ORACLE:
             raise ValueError("require_gpu_diff cannot use evidence_engine='gdstk-oracle'")
         if self.require_gpu_diff and self.geometry_cache_dir is not None:
@@ -233,12 +243,11 @@ class CompareConfig:
         object.__setattr__(self, "failure_policy", FailurePolicy.coerce(self.failure_policy))
         if self.tile_size <= 0:
             raise ValueError("tile_size must be positive")
-        if self.memory_budget_bytes is not None and self.memory_budget_bytes <= 0:
-            raise ValueError("memory_budget_bytes must be positive when set")
-        if self.require_gpu_diff and self.memory_budget_bytes is not None and (
-            type(self.memory_budget_bytes) is not int or self.memory_budget_bytes >= 1 << 64
-        ):
-            raise ValueError("strict CUDA memory_budget_bytes must be an unsigned 64-bit byte count")
+        if self.memory_budget_bytes is not None:
+            if type(self.memory_budget_bytes) is not int or self.memory_budget_bytes >= 1 << 64:
+                raise ValueError("memory_budget_bytes must be an unsigned 64-bit byte count")
+            if self.memory_budget_bytes <= 0:
+                raise ValueError("memory_budget_bytes must be positive when set")
         object.__setattr__(self, "allowed_regions", tuple(self.allowed_regions))
 
     def to_json_dict(self) -> dict[str, object]:
@@ -267,4 +276,6 @@ class CompareConfig:
             data["geometry_cache_dir"] = str(self.geometry_cache_dir)
         if self.require_gpu_diff:
             data["require_gpu_diff"] = True
+        if self.coverage_convention != CoverageConvention.AUTO:
+            data["coverage_convention"] = self.coverage_convention.value
         return data

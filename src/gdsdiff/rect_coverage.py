@@ -16,6 +16,8 @@ class RectCoverageUnsupported(RuntimeError):
 
 
 Rect = tuple[int, int, int, int]
+_RECT_CONTEXT_CHECK_LIMIT = 10_000_000
+_RECT_FRAGMENT_SLOT_LIMIT = 1 << 20
 
 
 @dataclass(frozen=True)
@@ -114,6 +116,7 @@ def run_cuda_rectangle_coverage_diff(
             f"rectangle coverage component exceeds CUDA rectangle limit: {max_rects} > {max_rects_per_component}"
         )
 
+    fragment_limit = _fragment_capacity(components, max_fragments_per_component)
     from .backends.cuda_ctypes import CudaCtypesUnavailable, run_cuda_rect_set_exact_fragments
 
     old_array = np.zeros((len(components), max_rects, 4), dtype=np.int64)
@@ -136,7 +139,7 @@ def run_cuda_rectangle_coverage_diff(
             new_array,
             old_counts,
             new_counts,
-            max_fragments=max_fragments_per_component,
+            max_fragments=fragment_limit,
         )
     except CudaCtypesUnavailable as exc:
         raise RectCoverageUnsupported(str(exc)) from exc
@@ -224,6 +227,7 @@ def run_metal_rectangle_coverage_diff(
             f"rectangle coverage component exceeds Metal rectangle limit: {max_rects} > {max_rects_per_component}"
         )
 
+    fragment_limit = _fragment_capacity(components, max_fragments_per_component)
     from .backends.metal_ctypes import MetalCtypesUnavailable, run_metal_rect_set_exact_fragments
 
     old_array = np.zeros((len(components), max_rects, 4), dtype=np.int64)
@@ -246,7 +250,7 @@ def run_metal_rectangle_coverage_diff(
             new_array,
             old_counts,
             new_counts,
-            max_fragments=max_fragments_per_component,
+            max_fragments=fragment_limit,
         )
     except MetalCtypesUnavailable as exc:
         raise RectCoverageUnsupported(str(exc)) from exc
@@ -288,6 +292,18 @@ def run_metal_rectangle_coverage_diff(
     )
 
 
+def _fragment_capacity(components, limit):
+    if limit <= 0:
+        raise ValueError("rectangle fragment limit must be positive")
+    # Each emitted rectangle is one cell between input coordinates.
+    # A single box has one cell, not the general kernel's 4096 slots.
+    max_intervals = max(2 * (len(part.old_rects) + len(part.new_rects)) - 1 for part in components)
+    limit = min(limit, max_intervals * max_intervals)
+    if 2 * len(components) * limit > _RECT_FRAGMENT_SLOT_LIMIT:
+        raise RectCoverageUnsupported("rectangle fragment workspace exceeds its bounded allowance")
+    return limit
+
+
 def _rectangles_by_layer(buffer: PolygonBuffer) -> dict[LayerSpec, tuple[Rect, ...]]:
     by_layer: dict[LayerSpec, list[Rect]] = {}
     for index, layer_id in enumerate(buffer.layer_ids):
@@ -320,8 +336,12 @@ def _dirty_components(layer: LayerSpec, old_rects: tuple[Rect, ...], new_rects: 
         return []
     candidates = tuple(sorted(set(old_rects) | set(new_rects)))
     components: list[set[Rect]] = [{rect} for rect in dirty]
+    work = _RECT_CONTEXT_CHECK_LIMIT
     changed = True
     while changed:
+        work -= len(components) * (len(candidates) + len(components))
+        if work < 0:
+            raise RectCoverageUnsupported("rectangle contact search exceeds its bounded work allowance")
         changed = False
         for component in components:
             bbox = _bbox_union(tuple(component))

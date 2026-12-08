@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.5.0
+
+- Make exact-rational geometry the default for `--require-gpu-diff`. CUDA
+  computes both directional differences, holes, and allowance cuts without
+  rounding off-grid crossings or falling back to a CPU comparison.
+- Add v2 reports and expanded JSONL with exact fractional coverage rings.
+  Source vertices and multiplicities are still reported separately. Use
+  `--coverage-convention legacy-rounded` for the previous v1 report format
+  and grid-rounded coverage. Ordinary CPU, Metal, and `--require-gpu`
+  dispatch are unchanged.
+- Bound comparison and artifact staging on both CPU and CUDA. Keep large
+  evidence out of flattened Python objects, and fail closed when a complete
+  comparison cannot fit the admitted workspace.
+- Qualify the complete original MJ2J2 wafer on an RTX 4080. In seven fresh
+  strict CUDA runs, the slowest comparison took 1.90 seconds and the slowest
+  full command took 6.97 seconds, including the expanded artifacts. The same
+  complete evidence passed a separate 512 MiB memory stress test.
+
 ## 0.4.0
 
 - Compare large sparse layouts on CPU without flattening matching cells and

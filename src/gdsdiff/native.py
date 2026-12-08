@@ -57,17 +57,23 @@ class NativeCapabilities:
 def discover_native_capabilities() -> NativeCapabilities:
     """Inspect already prepared capabilities without compiling native code."""
 
+    cuda_hidden = cuda_devices_hidden()
     return NativeCapabilities(
         tool_version=TOOL_VERSION,
         core_extension_available=_module_available("gdsdiff._gds_compare_core"),
-        cuda_extension_available=_module_available("gdsdiff._gds_compare_cuda"),
-        cuda_ctypes_available=_cuda_ctypes_available(),
+        cuda_extension_available=not cuda_hidden and _module_available("gdsdiff._gds_compare_cuda"),
+        cuda_ctypes_available=not cuda_hidden and _cuda_ctypes_available(),
         metal_ctypes_available=_metal_ctypes_available(),
         cmake_available=_which_tool("cmake", os.environ.get("PATH")) is not None,
         nvcc_available=resolve_nvcc_path() is not None,
         cuda_architectures=_cuda_architectures_from_env(),
         cuda_compile_flags=nvcc_architecture_flags(),
     )
+
+
+def cuda_devices_hidden() -> bool:
+    mask = os.environ.get("CUDA_VISIBLE_DEVICES")
+    return mask is not None and mask.strip() in {"", "-1"}
 
 
 @lru_cache(maxsize=16)

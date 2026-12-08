@@ -1,16 +1,15 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import contextmanager, nullcontext
 import json
+import os
 import sys
 from pathlib import Path
 
 from ._version import __version__
-from .api import compare_gds_files
 from .config import CompareConfig, parse_allowed_region, parse_allowed_whole_layer
-from .inventory import inventory_gds
-from .semantics import Backend, CompareStatus, EvidenceEngine, FailurePolicy
-from .templates import extract_template, find_template
+from .semantics import Backend, CompareStatus, CoverageConvention, EvidenceEngine, FailurePolicy
 
 
 def build_parser(
@@ -33,6 +32,9 @@ def build_parser(
     parser.add_argument("--layers", default="all", help="Layer selector such as '1:0,2:0' or 'all'.")
     parser.add_argument("--tile-size", type=int, default=1024)
     parser.add_argument("--backend", choices=[item.value for item in Backend], default=default_backend.value)
+    parser.add_argument("--coverage-convention", choices=[item.value for item in CoverageConvention],
+                        default=CoverageConvention.AUTO.value,
+                        help="'auto' uses exact-rational for --require-gpu-diff and legacy-rounded otherwise.")
     parser.add_argument(
         "--evidence-engine",
         choices=[item.value for item in EvidenceEngine],
@@ -66,7 +68,7 @@ def build_parser(
     parser.add_argument(
         "--audit-cpu-oracle",
         action="store_true",
-        help="After a GPU evidence path, run the CPU gdstk oracle as audit evidence when supported.",
+        help="Independently audit GPU evidence on CPU when supported; rational audits are limited to small scenes.",
     )
     parser.add_argument(
         "--exact-component-backend",
@@ -110,10 +112,26 @@ def build_parser(
     )
     parser.add_argument(
         "--memory-budget-bytes", type=int, metavar="BYTES",
-        help="With --require-gpu-diff, cap owned host and CUDA working memory separately.",
+        help="Cap owned CUDA and host workspaces separately; also bound normal CPU comparison and recovery.",
     )
     parser.add_argument("--quiet", action="store_true")
     return parser
+
+
+@contextmanager
+def _command_blas_default(standalone: bool):
+    settings = ("OPENBLAS_NUM_THREADS", "OPENBLAS_DEFAULT_NUM_THREADS", "GOTO_NUM_THREADS", "OMP_NUM_THREADS")
+    # Comparison uses NumPy arrays, not threaded BLAS. Avoid creating an
+    # idle thread pool on import, without changing embedding or user settings.
+    inherit = not standalone or "numpy" in sys.modules or any(key in os.environ for key in settings)
+    if inherit:
+        yield
+    else:
+        os.environ["OPENBLAS_NUM_THREADS"] = "1"
+        try:
+            yield
+        finally:
+            os.environ.pop("OPENBLAS_NUM_THREADS", None)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -134,6 +152,7 @@ def _main(
     default_backend: Backend,
     general_output: bool,
 ) -> int:
+    standalone = argv is None
     argv = list(sys.argv[1:] if argv is None else argv)
     if argv and argv[0] == "inspect":
         return _main_inspect(argv[1:], prog=f"{prog} inspect")
@@ -155,8 +174,6 @@ def _main(
         json_report_path, diff_gds_path, markdown_path, exact_diff_markdown_path = _resolve_artifact_paths(args)
         if args.require_gpu_diff and args.force_geometry_prefilter:
             raise ValueError("--require-gpu-diff cannot use --force-geometry-prefilter")
-        if args.memory_budget_bytes is not None and not args.require_gpu_diff:
-            raise ValueError("--memory-budget-bytes requires --require-gpu-diff")
         evidence_engine = _resolve_evidence_engine(
             args.evidence_engine,
             args.backend,
@@ -182,23 +199,30 @@ def _main(
             require_gpu=args.require_gpu,
             require_gpu_diff=args.require_gpu_diff,
             memory_budget_bytes=args.memory_budget_bytes,
+            coverage_convention=args.coverage_convention,
         )
-        result = compare_gds_files(
-            config,
-            json_report_path=json_report_path,
-            diff_gds_path=diff_gds_path,
-            markdown_path=markdown_path,
-            exact_diff_markdown_path=exact_diff_markdown_path,
-            exact=args.exact,
-            verify_exact_after_fast=args.verify_exact_after_fast,
-            audit_cpu_oracle=args.audit_cpu_oracle,
-            use_fast_shortcuts=not args.force_geometry_prefilter,
-            use_structural_guard=args.structural_guard,
-            use_native_geometry_guard=args.native_geometry_guard,
-            exact_component_backend=args.exact_component_backend,
-            command=(prog, *argv),
-            _cli_report_only=True,
-        )
+        with _command_blas_default(standalone):
+            from .api import compare_gds_files
+            from .backends.cuda_exact import _cuda_command_wait_policy
+
+        # Only a command entrypoint owns its process-wide CUDA wait settings.
+        with (_cuda_command_wait_policy() if standalone else nullcontext()):
+            result = compare_gds_files(
+                config,
+                json_report_path=json_report_path,
+                diff_gds_path=diff_gds_path,
+                markdown_path=markdown_path,
+                exact_diff_markdown_path=exact_diff_markdown_path,
+                exact=args.exact,
+                verify_exact_after_fast=args.verify_exact_after_fast,
+                audit_cpu_oracle=args.audit_cpu_oracle,
+                use_fast_shortcuts=not args.force_geometry_prefilter,
+                use_structural_guard=args.structural_guard,
+                use_native_geometry_guard=args.native_geometry_guard,
+                exact_component_backend=args.exact_component_backend,
+                command=(prog, *argv),
+                _cli_report_only=True,
+            )
     except Exception as exc:
         print(f"{prog}: {exc}", file=sys.stderr)
         return 2
@@ -248,6 +272,8 @@ def _main(
 
 
 def _main_inspect(argv: list[str], *, prog: str) -> int:
+    from .inventory import inventory_gds
+
     parser = argparse.ArgumentParser(prog=prog, description="List GDS units, cells, layers, and stored records without flattening.")
     parser.add_argument("gds", type=Path)
     parser.add_argument("--top", help="Cell to inspect. Defaults to the top-level cell when unambiguous.")
@@ -312,6 +338,8 @@ def build_find_template_parser(*, prog: str = "gdsdiff find-template") -> argpar
 
 
 def _main_extract_template(argv: list[str], *, prog: str) -> int:
+    from .templates import extract_template
+
     parser = build_extract_template_parser(prog=prog)
     args = parser.parse_args(argv)
     try:
@@ -339,6 +367,8 @@ def _main_extract_template(argv: list[str], *, prog: str) -> int:
 
 
 def _main_find_template(argv: list[str], *, prog: str) -> int:
+    from .templates import find_template
+
     parser = build_find_template_parser(prog=prog)
     args = parser.parse_args(argv)
     try:

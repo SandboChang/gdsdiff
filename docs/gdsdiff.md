@@ -49,6 +49,40 @@ CPU-only reference that reads the original files, not a reuse of native GPU
 inputs. Use the same top, layers, and allowed regions for both. Do not mix
 `--require-gpu` with `--exact` or `--evidence-engine gdstk-oracle`.
 
+### Coverage Convention
+
+`--coverage-convention auto` selects order-independent `exact-rational`
+coverage with `--require-gpu-diff` and keeps the existing convention on all
+other paths. Use `legacy-rounded` to reproduce archived strict CUDA reports.
+
+```bash
+python -m gdsdiff before.gds after.gds --backend cuda --require-gpu-diff --output-dir rational_diff
+```
+
+`exact-rational` computes both directions of filled coverage and their
+allowance partitions on the normalized input grid. Off-grid intersections
+remain exact fractions; they are not rounded, rasterized, or passed to the
+legacy Boolean. Strict CUDA discovers contacts and traces the classified
+boundaries on CUDA. Host preparation and writing files are not CPU coverage
+work. GDSTK may normalize supported non-native elements, such as paths or
+nonorthogonal references, in a bounded worker before upload. Strict CUDA
+reports incomplete evidence if a context cannot fit the exact coordinate or
+workspace limits; it does not substitute a different convention or a CPU
+verdict. `--backend cpu --coverage-convention exact-rational` selects the
+compiler-free exact CPU implementation. Non-strict CUDA may fall back to
+that same bounded implementation.
+
+Both conventions write the standard expanded artifact set. Rational
+coverage uses [v2 reports and sidecars](gdsdiff_report.md#exact-rational-coverage);
+source inventory still preserves normalized source vertices and counts.
+Use a fresh disk-backed output directory for repeated dense comparisons.
+Writing the complete evidence can take longer than computing it, and
+replacing multi-gigabyte artifacts can add filesystem work.
+An optional `--diff-gds` is an integer-grid preview only. On a small scene,
+`--audit-cpu-oracle` requests independent exact slab verification; it is not
+part of normal comparison. Do not pair `exact-rational` with the rounded
+`gdstk-oracle` backend or the geometry cache.
+
 ### CPU Hierarchy Path
 
 The normal CPU path tries `cpu-hierarchy` on large inputs, including small GDS
@@ -64,9 +98,30 @@ The fast path covers integer-grid boundaries and supported integer reference
 transforms and pitches. It can decline on unsupported elements, grids, large
 changed contexts, or rounding that needs the full layer sweep. When it
 declines, the existing bounded GDSTK reference is tried instead. Its diagnostic
-is in `exact_fallback.cpu_hierarchy`. An explicit `--evidence-engine gdstk-oracle`
+is in `exact_fallback.cpu_hierarchy`. Where the host C++ compiler is available
+on Linux or macOS, normal CPU comparison can also replay a dense normalized
+layer with the same checked rounding and full-layer event order as the
+device sweep. It reuses source-edge slots and allocates topology pages as
+needed under the same scratch allowance. It runs inside the normal CPU
+worker, uses no CUDA, and streams large evidence instead of returning a
+giant Python result to the parent. This is an optional production path,
+reported as `cpu-streamed-checked`, not an audit. The GDSTK paths do not
+require a compiler. An explicit `--evidence-engine gdstk-oracle`
 or `--audit-cpu-oracle` still uses independent GDSTK input normalization, not
-the production hierarchy proof.
+the production hierarchy proof. CPU selection and automatic CPU fallback run
+in a fresh, resource-limited process on supported platforms. The limit is
+installed before importing the geometry libraries, not after flattening a
+layer. File normalization counts reachable placements and vertices before
+expanding arrays and admits room for both inputs and Boolean work. The CLI
+returns the report, not a second copy of the full geometry, to the caller.
+The legacy tile prefilter also counts total assignments before building its
+index. A small file with wide polygons can exceed that limit; the comparison
+then uses bounded CPU exact work instead of expanding the tile grid.
+Legacy GPU contact searches and rectangle fragment arrays also have limits.
+Rectangle output capacity is computed from the input grid rather than
+reserving the maximum for every component.
+
+### Strict CUDA
 
 Use the separate CUDA-only requirement when the comparison itself must stay on
 the device:
@@ -81,37 +136,97 @@ equivalent is `CompareConfig(..., require_gpu_diff=True)`. It runs full-vertex
 inventory comparison, closed same-layer context proof, directional coverage and
 holes, and allowance classification on CUDA. Strict ingest indexes cell-local
 records and placements and uploads checked DBU batches, not a flattened pair.
-Equal definitions at verified placements are compared once; remaining records
+Equal definitions at verified placements are compared once. A moved occurrence
+of the same definition is **not** skipped. Remaining records
 are matched by exact normalized vertices and multiplicity even when hierarchies
 differ. GDS features outside the integer reader use cell-local GDSTK
 normalization, not GDSTK coverage.
 
 For sparse changes, CUDA keeps the complete closed same-layer contact context,
-including matched touchers. Orthogonal groups keep their integer arrangement.
+including matched touchers. The verified surplus bounds are tracked
+independently of the inventory writer. On dense layers, fixed-size spatial
+bins conservatively enclose the whole surplus polygons without retaining
+their vertices or repeating the inventory report. A stored inventory larger
+than RAM does not, by itself, require whole-layer coverage. Large admitted
+inventory jobs route complete keys to GPU proof batches by world X,
+preserving original record order within each batch; equal keys never straddle
+batch boundaries.
+
+Rational coverage uses a CUDA index of complete edges, exact contact parameters
+and winding predicates. It joins directed boundaries on-device, including
+holes and allowance cuts. Work and memory are bounded by admitted batches;
+disjoint scopes do not have to share a global sweep order. The amount of
+input, actual edge contact work, and expanded evidence still affect runtime.
+
+### Legacy-Rounded Coverage
+
+Orthogonal groups keep their integer arrangement. The indexed GPU path
+queries whole edges and exact rational split positions rather than pixels.
+For admitted boundary graphs it joins exact directed endpoints on the
+device. Unproved contacts or ambiguous joins keep the existing checked
+CUDA recovery.
 Independent diagonal groups can use the general CUDA sweep if their exact
 directional boundaries certify its output. This can include matched diagonal
-touchers; a bounding box alone is not sufficient. When a local proof cannot
-certify the rounding or topology, CUDA replays the original sweep. It splits
+touchers; a bounding box alone is not sufficient. Some dense bands with
+strictly disjoint small groups can run independent rounded jobs on CUDA.
+They retain the full band's cleaned beam schedule, including repeated
+levels from horizontal promotions, and global minima ranks. Events with a
+unique or provably commuting order can run directly. Otherwise a bounded
+device tape reconstructs the original crossing order across the whole
+band and verifies each group's contacts before applying that order. An
+unproved schedule or order returns the whole band to the original sweep.
+Adjacent closed Y ranges can be submitted together to this proof when
+workspace permits. If the combined proof declines, they keep their
+original separate sweep bounds.
+When a local proof cannot certify the rounding or topology, CUDA replays
+the original sweep. It splits
 work at strict Y gaps between complete input records, while preserving the
 full layer's origin and the order of equal-Y events. Within a large band,
 strict X gaps allow separate active edge lists that share the scanbeam
 schedule and intersection order. It does not slice polygons or substitute a
-local sweep with missing events. Large
-recovery jobs advance in bounded arenas, reusing intersection scratch. An
+local sweep with missing events. When changed source inventory is too large
+to retain, sorted full-vertex records spill to private temporary files and
+are merged for the original Markdown/JSONL writer. Large finished coverage,
+allowance and fracture packets use the same bounded spill policy. The CLI
+reads their small report samples and emits all artifact vertices without
+building a Python object for every stored point. This is storage for the
+evidence, not swap space for the sweep. The spill has a separate 16 GiB
+disk allowance including merge copies. Dense replay ranks minima on
+the full layer, then uploads whole paths by band. Within a large band it
+reuses source-edge slots after the path and its queued horizontals retire.
+The independent parts draw topology pages from the same bounded arena and
+index contour repair candidates instead of scanning every output for a
+local join. Independent bands can run concurrently when both ledgers admit
+the wave; dense bands of similar cost are scheduled together. Tight budgets
+use serial bands with the same geometry. An
 indivisible band that needs more workspace fails closed. Failed checks, device
 errors, or insufficient memory exit 2 without CPU diff fallback or partial
 exact geometry. Allowance windows never crop the comparison.
 
+### Workspace Limits And Audit
+
 Set `--memory-budget-bytes BYTES` in strict CUDA mode to cap comparator-owned
 host and device working allocations separately. This includes input staging,
 sort scratch, coverage, policy, and retained evidence, but not fixed Python
-or CUDA driver usage. The default uses bounded batches and available memory
-with headroom; the on-disk GDS size is not a universal memory limit. Explicit
-CPU and Metal modes do not require CUDA. Automatic CPU recovery and escalation
-from a failed window use an isolated host-memory-limited worker on supported
-platforms, rather than retrying a larger operation in the caller.
+or CUDA driver usage. Without an explicit budget, each workspace is capped
+at 2 GiB or seven-eighths of available memory, whichever is smaller. This
+is a ceiling, not a reservation or a minimum. Explicit
+CPU and Metal modes do not require CUDA. On ordinary CPU comparisons and CPU
+recovery the flag can lower the worker's independent safety ceiling (at most
+2 GiB); passing more does not lift it. A declined GPU operation releases its
+inputs before retrying on CPU. An explicit CPU audit is separate and is never
+implicitly added merely because GPU inventory spills. Fixed interpreter and
+driver costs, private temporary disk, host RSS and device allocations are
+different quantities. Large native jobs emit progress on stderr before the
+final report; it is not a comparison verdict.
+An uncached native accelerator can also need a one-time compiler run. It is
+announced separately and compiler processes inherit an OS memory limit of at
+most 4 GiB. Prepare strict CUDA once with `python -m gdsdiff.cuda_setup --exact-diff` before
+measuring a fresh CLI's comparison-only RSS and runtime.
+An empty `CUDA_VISIBLE_DEVICES` or `CUDA_VISIBLE_DEVICES=-1` prevents
+CUDA preparation and automatic dispatch to an already cached CUDA backend.
 
-Add `--audit-cpu-oracle` to read the inputs independently after device cleanup
+With `legacy-rounded`, add `--audit-cpu-oracle` to read the inputs independently after device cleanup
 and check directional coverage, allowance classification, and complete source
 vertex multisets. It packs one layer at a time, not both flattened layouts
 as Python objects. Identical layers require complete normalized vertex and
@@ -143,9 +258,10 @@ flattened layouts to a worker. They release the native input buffers before a
 separate final CPU audit.
 
 Do not combine the strict requirement with CPU-only evidence options,
-geometry caching, or CPU prefilter/guard options. Optional `--diff-gds` uses
-device fracture and fails closed if the geometry cannot be encoded at the
-diff GDS artifact's existing scale.
+geometry caching, or CPU prefilter/guard options. In the rounded convention,
+optional `--diff-gds` uses device fracture and fails closed if the geometry
+cannot be encoded at the diff GDS artifact's existing scale. In the rational
+convention it is an integer preview; the JSONL retains the exact geometry.
 
 Outside strict CUDA, the native GPU evidence path supports translation and unit-magnification
 single references rotated by multiples of 90 degrees with no reflection or
@@ -246,7 +362,11 @@ the policy-aware CPU oracle can return 0 for allowed-only changes.
 
 ## Review Protocol
 
-Start by reading only these sections of `exact_diff.md`:
+For rational v2, start with `report.json`. Use `Filled Coverage` or `Source
+Polygon Inventory` in `exact_diff.md` for the specific changes under review,
+then look up their exact coordinates in `diff_vertices.jsonl`.
+
+For rounded v1, start by reading only these sections of `exact_diff.md`:
 
 1. `Comparator Evidence`
 2. `Agent Minimal Read`

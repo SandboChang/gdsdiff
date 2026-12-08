@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from array import array
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from itertools import chain
 from pathlib import Path
@@ -13,11 +13,14 @@ import gdstk
 import numpy as np
 
 from .backends.cuda_exact import (
-    CudaExactDiffError, FileEvidence, _JoinedEvidence, _host_work_limit, run_cuda_resident_diff,
+    CudaExactDiffError, FileEvidence, _COMPAT_SPILL_LIMIT, _JoinedEvidence, _host_work_limit, run_cuda_resident_diff,
 )
 from ._recovery_worker import run_cpu_recovery
+from ._temp_storage import disk_temp_directory
 from .config import LayerSpec
-from .extract import _extract_polygon_records_fast_from_range, _extract_polygon_records_serial, _fast_integer_snap_scale
+from .extract import (
+    _extract_polygon_records_fast_from_range, _extract_polygon_records_serial, _fast_integer_snap_scale, _placed_polygons,
+)
 from .gds_metadata import GdsMetadata, decimal_from_number
 from .geometry import LayerTable, PolygonBuffer
 from .grid import resolve_comparison_grid
@@ -38,47 +41,6 @@ class _HostAdmission:
                 {"host_memory": {"limit_bytes": self.limit, "planned_peak_bytes": self.planned,
                                  "rejected_bytes": size, "rejected_stage": stage}},
             )
-
-
-def _offsets(repetition):
-    if repetition is None or not repetition.size:
-        yield 0.0, 0.0
-    elif repetition.columns is not None:
-        if repetition.spacing is None:
-            a, b = repetition.v1, repetition.v2
-        else:
-            a, b = (repetition.spacing[0], 0.0), (0.0, repetition.spacing[1])
-        for col in range(repetition.columns):
-            for row in range(repetition.rows):
-                yield col * a[0] + row * b[0], col * a[1] + row * b[1]
-    else:
-        yield from repetition.get_offsets()
-
-
-def _cell_polygons(cell, layer):
-    for polygon in cell.polygons:
-        if (polygon.layer, polygon.datatype) == (layer.layer, layer.datatype):
-            yield polygon
-    for path in cell.paths:
-        if not any(layer.layer == a and layer.datatype == b for a, b in zip(path.layers, path.datatypes)):
-            continue
-        for polygon in path.to_polygons():
-            if (polygon.layer, polygon.datatype) == (layer.layer, layer.datatype):
-                yield polygon
-
-
-def _placed_polygons(cell, layer):
-    # GDSTK orders complete child polygons before applying a reference's
-    # repetitions. Deferred transforms keep that order without a child array.
-    for polygon in _cell_polygons(cell, layer):
-        yield polygon, ()
-    for ref in cell.references:
-        if not isinstance(ref.cell, gdstk.Cell):
-            continue
-        for polygon, transforms in _placed_polygons(ref.cell, layer):
-            for x, y in _offsets(ref.repetition):
-                yield polygon, (*transforms, (ref.magnification, ref.x_reflection, ref.rotation,
-                                             (ref.origin[0] + x, ref.origin[1] + y)))
 
 
 @dataclass
@@ -210,7 +172,8 @@ def _write_compatible_inputs(config, root: Path, limit: int):
             for name in _ARRAYS:
                 array_view = getattr(buf, name)
                 retained += array_view.nbytes + 4096
-                admission.require(retained, "GDSTK packed transfer")
+                if retained > _COMPAT_SPILL_LIMIT:
+                    raise CudaExactDiffError("GDSTK normalized layers exceed their private disk allowance", {})
                 np.save(root / f"{layer.layer}-{layer.datatype}-{side}-{name}.npy", array_view, allow_pickle=False)
         del p, q, buf, array_view
     if config.layers != "all" and not config.allow_empty_selected_layer:
@@ -218,7 +181,8 @@ def _write_compatible_inputs(config, root: Path, limit: int):
         if absent:
             raise ValueError(f"selected layer(s) absent in both inputs: {', '.join(str(x) for x in sorted(absent))}")
 
-    return layers, a.name, b.name, counts, tuple(totals), parse, (old.metadata, new.metadata), tuple(raw), tuple(errors), admission.planned
+    return (layers, a.name, b.name, counts, tuple(totals), parse, (old.metadata, new.metadata),
+            tuple(raw), tuple(errors), admission.planned, retained)
 
 
 def _read_compatible_layer(root, layer, side, count):
@@ -232,13 +196,13 @@ def run_cuda_compat_diff(config, *, diff_gds: bool):
     if config.path_policy == PathPolicy.REPORT_ONLY:
         raise ValueError("report-only path policy cannot produce a passing extraction")
     limit = _host_work_limit(config.memory_budget_bytes)
-    with TemporaryDirectory(prefix="gdsdiff-compat-") as directory:
-        root = Path(directory)
-        layers, old, new, counts, totals, parse, meta, raw, errors, planned = run_cpu_recovery(
+    with ExitStack() as stack:
+        root = Path(stack.enter_context(TemporaryDirectory(prefix="gdsdiff-compat-", dir=disk_temp_directory())))
+        layers, old, new, counts, totals, parse, meta, raw, errors, planned, normalized_disk = run_cpu_recovery(
             _write_compatible_inputs, config, root, limit, limit=limit,
         )
         admission = _HostAdmission(limit)
-        builder = _JoinedEvidence(limit, admission.require)
+        builder = _JoinedEvidence(limit, admission.require, stack=stack, normalized_disk_bytes=normalized_disk)
         for layer in layers:
             before, after = counts.get(layer, (0, 0))
             p, q = (_read_compatible_layer(root, layer, side, count) for side, count in enumerate((before, after)))

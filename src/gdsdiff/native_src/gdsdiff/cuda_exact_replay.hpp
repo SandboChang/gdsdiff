@@ -197,14 +197,18 @@ struct ReplaySweep {
 
 struct SweepEvent {
     cuda_clipper::IntersectNode node;
-    unsigned part, ordinal;
+    unsigned part, next;
 };
 
 struct ReplayControl {
     Workspace workspace;
     Vector<SweepEvent> events;
+    unsigned first[kReplayParts];
+    bool parallel_apply = false;
     bool started = false;
     bool complete;
+    unsigned epoch = 0;
+    bool loaded = false;
 
     __device__ ReplayControl(unsigned char* data, size_t capacity, bool empty)
         : workspace{data, capacity}, events(workspace), complete(empty) {}
@@ -242,22 +246,24 @@ __global__ void begin_replay_bands(const PathRef* paths, const ReplayBand* bands
 __device__ void shared_intersections(ReplayControl& control, ReplaySweep* states, unsigned parts) {
     auto& events = control.events;
     events.clear();
+    control.parallel_apply = false;
     for (unsigned p = 0; p < parts; ++p) {
         auto& clipper = states[p].clipper;
         for (unsigned i = 0; i < clipper.intersections(); ++i)
-            if (!events.push_back({clipper.intersection(i), p, i})) return;
+            if (!events.push_back({clipper.intersection(i), p, UINT_MAX})) return;
     }
     if (events.size() > 1) {
         // Across strict X gaps, bubble passes make the same local swaps. The
         // unsplit list interleaves those swaps by pass and then left to right.
         cuda_clipper::sort(events.begin(), events.end(), [] __device__ (const SweepEvent& a, const SweepEvent& b) {
             if (a.node.Pass != b.node.Pass) return a.node.Pass < b.node.Pass;
-            return a.part == b.part ? a.ordinal < b.ordinal : a.part < b.part;
+            return a.part == b.part ? a.node.Order < b.node.Order : a.part < b.part;
         });
         cuda_clipper::sort(events.begin(), events.end(), [] __device__ (const SweepEvent& a, const SweepEvent& b) {
             return a.node.Pt.Y > b.node.Pt.Y;
         });
-        for (unsigned p = 0; p < parts; ++p) states[p].clipper.SharedOrderStart();
+        for (unsigned p = 0; p < parts; ++p)
+            if (states[p].clipper.intersections()) states[p].clipper.SharedOrderStart();
         const auto adjacent = [&](const SweepEvent& e) { return states[e.part].clipper.SharedAdjacent(e.node); };
         for (size_t i = 0; i < events.size(); ++i) {
             if (!adjacent(events[i])) {
@@ -270,7 +276,120 @@ __device__ void shared_intersections(ReplayControl& control, ReplaySweep* states
             states[event.part].clipper.SharedOrderSwap(event.node);
         }
     }
-    for (auto& e : events) states[e.part].clipper.ApplyShared(e.node);
+    unsigned affected = 0;
+    if (events.size() >= 32) for (const auto& e : events) affected |= 1u << e.part;
+    if (!(affected & (affected - 1))) {
+        for (auto& e : events) states[e.part].clipper.ApplyShared(e.node);
+        return;
+    }
+    // The global sort and adjacency repair are ordered. Applying their
+    // result across strict X gaps is not: each part has its own edges,
+    // winding counts and contour ownership. Keep each part's subsequence.
+    unsigned tails[kReplayParts];
+    for (unsigned p = 0; p < parts; ++p) control.first[p] = UINT_MAX;
+    for (unsigned i = 0; i < events.size(); ++i) {
+        const auto part = events[i].part;
+        if (control.first[part] == UINT_MAX) control.first[part] = i;
+        else events[tails[part]].next = i;
+        tails[part] = i;
+    }
+    control.parallel_apply = true;
+}
+
+struct SharedBeams {
+    cuda_clipper::cInt local[kReplayParts];
+    cuda_clipper::cInt top;
+};
+
+template <bool Distributed>
+__device__ __forceinline__ void sync_replay() {
+    if constexpr (Distributed) cooperative_groups::this_grid().sync();
+    else __syncthreads();
+}
+
+// The workers share the original intersection order, but may pause before
+// a source-load boundary without exporting its progress to the host.
+template <bool Distributed>
+__device__ __noinline__ bool advance_shared_beams(ReplayControl& control, ReplaySweep* group,
+        const ReplayBand& band, unsigned direction, GeometrySink sink, Status* status, SharedBeams& beam_state,
+        long long floor, bool streamed, unsigned lanes) {
+    const unsigned part = Distributed ? blockIdx.x : threadIdx.x / lanes;
+    const bool coordinator = threadIdx.x == 0 && (!Distributed || blockIdx.x == 0);
+    using Y = cuda_clipper::cInt;
+    constexpr Y none = LLONG_MIN;
+    auto& local_y = beam_state.local;
+    auto& top = beam_state.top;
+    const auto lane = threadIdx.x % lanes;
+    const auto members = (~0u >> (32 - lanes)) << ((threadIdx.x & 31) - lane);
+    const bool active = lane == 0 && part < band.part_count;
+    for (unsigned beam = 0; beam < (streamed ? 32 : 512); ++beam) {
+        if (active) {
+            Y y;
+            local_y[part] = group[part].clipper.next_y(y) ? y : none;
+        }
+        sync_replay<Distributed>();
+        if (coordinator) {
+            top = none;
+            for (unsigned p = 0; p < band.part_count; ++p) {
+                top = max(top, local_y[p]);
+                control.workspace.fail(group[p].workspace.status);
+            }
+        }
+        sync_replay<Distributed>();
+        if (top != none && top <= floor && control.workspace.ok()) return false;
+        if (top == none || !control.workspace.ok()) {
+            if (!streamed && active && control.workspace.ok()) {
+                auto& state = group[part];
+                PolyTree tree(state.workspace);
+                if (state.clipper.Finish(tree)) emit_tree(state.workspace, tree, band.task.origin, band.layer, direction, sink);
+            }
+            sync_replay<Distributed>();
+            if (coordinator) {
+                for (unsigned p = 0; p < band.part_count; ++p) control.workspace.fail(group[p].workspace.status);
+                *status = control.workspace.status;
+                control.complete = true;
+            }
+            return false;
+        }
+        // In a part with only vertical bounds and no queued horizontal,
+        // a foreign beam cannot cross or promote an edge. Keep sharing
+        // its global position for any part that can still be affected.
+        bool sweep_here = part < band.part_count &&
+            (!streamed || group[part].clipper.NeedsSharedBeam(local_y[part], top));
+        if (control.started && streamed && sweep_here && local_y[part] != top &&
+            group[part].clipper.IgnoreForeignProjection(local_y[part],lane,lanes,members)) sweep_here = false;
+        if (!control.started) {
+            if (active) group[part].clipper.SeedShared(top);
+            sync_replay<Distributed>();
+            if (coordinator) control.started = true;
+        } else {
+            if (sweep_here) {
+                auto& clipper = group[part].clipper;
+                if (streamed && clipper.HasWarpProjection()) clipper.CollectSharedWarp(top, lane, lanes, members);
+                else if (active) clipper.CollectShared(top);
+            }
+            sync_replay<Distributed>();
+            if (coordinator) {
+                for (unsigned p = 0; p < band.part_count; ++p) control.workspace.fail(group[p].workspace.status);
+                if (control.workspace.ok()) shared_intersections(control, group, band.part_count);
+            }
+            sync_replay<Distributed>();
+            if (sweep_here && control.workspace.ok()) {
+                auto& clipper = group[part].clipper;
+                if (control.parallel_apply) {
+                    if (active) for (auto i = control.first[part]; i != UINT_MAX; i = control.events[i].next)
+                        clipper.ApplyShared(control.events[i].node);
+                    if (streamed) __syncwarp(members);
+                }
+                if (group[part].workspace.ok()) {
+                    if (streamed && clipper.HasWarpProjection()) clipper.FinishSharedWarp(top, lane, lanes, members);
+                    else if (active) clipper.FinishSharedBeam(top);
+                }
+            }
+        }
+        sync_replay<Distributed>();
+    }
+    return true;
 }
 
 __global__ void advance_replay_bands(ReplayControl* controls, ReplaySweep* states, unsigned stride,
@@ -281,9 +400,8 @@ __global__ void advance_replay_bands(ReplayControl* controls, ReplaySweep* state
     auto& control = controls[blockIdx.x];
     if (control.complete) return;
     auto* group = states + blockIdx.x * stride;
-    const unsigned part = threadIdx.x;
     if (band.part_count == 1) {
-        if (part) return;
+        if (threadIdx.x) return;
         auto& state = group[0];
         if (!state.clipper.Advance(512)) {
             atomicAdd(pending, 1);
@@ -295,56 +413,10 @@ __global__ void advance_replay_bands(ReplayControl* controls, ReplaySweep* state
         control.complete = true;
         return;
     }
-    using Y = cuda_clipper::cInt;
-    constexpr Y none = LLONG_MIN;
-    __shared__ Y local_y[kReplayParts];
-    __shared__ Y top;
-    const bool active = part < band.part_count;
-    for (unsigned beam = 0; beam < 512; ++beam) {
-        if (active) {
-            Y y;
-            local_y[part] = group[part].clipper.next_y(y) ? y : none;
-        }
-        __syncthreads();
-        if (!part) {
-            top = none;
-            for (unsigned p = 0; p < band.part_count; ++p) {
-                top = max(top, local_y[p]);
-                control.workspace.fail(group[p].workspace.status);
-            }
-        }
-        __syncthreads();
-        if (top == none || !control.workspace.ok()) {
-            if (active && control.workspace.ok()) {
-                auto& state = group[part];
-                PolyTree tree(state.workspace);
-                if (state.clipper.Finish(tree)) emit_tree(state.workspace, tree, band.task.origin, band.layer, id % 2, sink);
-            }
-            __syncthreads();
-            if (!part) {
-                for (unsigned p = 0; p < band.part_count; ++p) control.workspace.fail(group[p].workspace.status);
-                statuses[id] = control.workspace.status;
-                control.complete = true;
-            }
-            return;
-        }
-        if (!control.started) {
-            if (active) group[part].clipper.SeedShared(top);
-            __syncthreads();
-            if (!part) control.started = true;
-        } else {
-            if (active) group[part].clipper.CollectShared(top);
-            __syncthreads();
-            if (!part) {
-                for (unsigned p = 0; p < band.part_count; ++p) control.workspace.fail(group[p].workspace.status);
-                if (control.workspace.ok()) shared_intersections(control, group, band.part_count);
-            }
-            __syncthreads();
-            if (active && control.workspace.ok()) group[part].clipper.FinishSharedBeam(top);
-        }
-        __syncthreads();
-    }
-    if (!part) atomicAdd(pending, 1);
+    __shared__ SharedBeams beam_state;
+    const bool more = advance_shared_beams<false>(control, group, band, id % 2, sink, statuses + id, beam_state,
+                                           LLONG_MIN, false, 1);
+    if (more && !threadIdx.x) atomicAdd(pending, 1);
 }
 
 __global__ void retain_settled(const GeometryRow* rows, const Point* points, unsigned count,
@@ -379,6 +451,8 @@ __global__ void retain_settled(const GeometryRow* rows, const Point* points, uns
     row.vertex_offset = vertex;
     sink.rows[at] = row;
 }
+
+#include "cuda_exact_stream_replay.hpp"
 
 std::unique_ptr<DeviceGeometry> compare_replay_bands(const Record* records, const DeviceBuffer<std::uint64_t>& device_keys,
         const DeviceBuffer<PathRef>& original, unsigned count, const LayerInfo* layers, unsigned layer_count,
@@ -437,17 +511,30 @@ std::unique_ptr<DeviceGeometry> compare_replay_bands(const Record* records, cons
             return packed[a].box.x0 != packed[b].box.x0 ? packed[a].box.x0 < packed[b].box.x0 : a < b;
         });
         const unsigned first_part = unsigned(parts.size());
+        std::pmr::vector<unsigned> stops(memory);
+        if (split_x) {
+            auto right = packed[order[first]].box.x1;
+            for (unsigned j=first+1;j<end;++j) {
+                const auto box = packed[order[j]].box;
+                if (box.x0>right) { stops.push_back(j); right=box.x1; }
+                else right=std::max(right,box.x1);
+            }
+        }
+        stops.push_back(end);
+        size_t boundary=0;
         unsigned subjects = 0;
         std::uint64_t prefix = 0;
         for (unsigned p = first; p < end;) {
-            unsigned q = end;
-            if (split_x && parts.size() - first_part + 1 < kReplayParts) {
-                auto right = packed[order[p]].box.x1;
-                for (q = p + 1; q < end && packed[order[q]].box.x0 <= right; ++q)
-                    right = std::max(right, packed[order[q]].box.x1);
-            }
+            unsigned q = stops[boundary++];
             auto finish = prefix;
             for (unsigned i = p; i < q; ++i) finish += packed[order[i]].vertices;
+            const unsigned slots=kReplayParts-unsigned(parts.size()-first_part);
+            while (stops.size()-boundary>=slots &&
+                   (slots==1 || finish-prefix<(vertices-prefix)/slots)) {
+                const auto next=stops[boundary++];
+                for (unsigned i=q;i<next;++i) finish+=packed[order[i]].vertices;
+                q=next;
+            }
             std::sort(order.begin() + p, order.begin() + q);
             unsigned mid = p;
             while (mid < q && unsigned(keys[order[mid]]) < old_count) ++mid;
@@ -480,7 +567,23 @@ std::unique_ptr<DeviceGeometry> compare_replay_bands(const Record* records, cons
     subdivisions.upload(parts.data(), parts.size());
     DeviceBuffer<unsigned> minima_offsets(count + 1);
     std::unique_ptr<DeviceBuffer<unsigned>> ranks;
-    build_replay_ranks(paths, order, packed, bands, keys, band_for_path, old_count, budget, stats, minima_offsets, ranks);
+    if (const auto* global = deferred.projection) {
+        const auto& ids = *deferred.path_ids;
+        std::pmr::vector<unsigned> off(count + 1,memory), local(memory);
+        for (unsigned i = 0; i < count; ++i) {
+            const auto p = ids.at(unsigned(keys[order[i]]));
+            off[i+1] = off[i] + global->offsets[p+1] - global->offsets[p];
+        }
+        local.reserve(2ull*off.back()+1);
+        for (const auto& ranks : global->rank) for (auto i : order) {
+            const auto p = ids[unsigned(keys[i])];
+            local.insert(local.end(),ranks.begin()+global->offsets[p],ranks.begin()+global->offsets[p+1]);
+        }
+        local.push_back(0);
+        minima_offsets.upload(off.data(),off.size());
+        ranks = std::make_unique<DeviceBuffer<unsigned>>(local.size());
+        ranks->upload(local.data(),local.size());
+    } else build_replay_ranks(paths, order, packed, bands, keys, band_for_path, old_count, budget, stats, minima_offsets, ranks);
     std::pmr::vector<unsigned char> changed(bands.size(), 1, memory);
     {
         DeviceBuffer<unsigned char> flags(bands.size());
@@ -495,12 +598,16 @@ std::unique_ptr<DeviceGeometry> compare_replay_bands(const Record* records, cons
     // An estimate only sets the arena size; the allocator also bounds every
     // object actually created by the sweep, including dense intersections.
     const size_t available = available_workspace(budget);
-    const size_t batch_target = std::min<size_t>(3ull << 30, available - available / 4);
-    const size_t arena_cap = std::min<size_t>(1ull << 30, batch_target) & ~size_t(15);
-    unsigned tasks = 0;
+    const size_t batch_target = std::min<size_t>(deferred.projection ? 32ull << 20 : 128ull << 20, available - available / 4);
+    const size_t arena_cap = std::min<size_t>(1ull << 30, available - available / 4) & ~size_t(15);
+    std::pmr::vector<std::unique_ptr<StreamSchedule>> programs(bands.size(),memory);
+    unsigned tasks = 0, legacy_tasks = 0;
     for (unsigned i = 0; i < bands.size(); ++i) {
         const auto& band = bands[i];
         const auto& t = band.task;
+        if (deferred.projection && changed[i] && band.replay && band.vertices>=65536) {
+            programs[i]=std::make_unique<StreamSchedule>(*deferred.projection,*deferred.path_ids,band,parts,order,packed,keys);
+        }
         if (band.replay && !changed[i]) ++stats.replay_identical_bands;
         for (unsigned dir = 0; dir < 2; ++dir) {
             const bool empty = dir ? t.mid == t.end : t.first == t.mid;
@@ -511,15 +618,17 @@ std::unique_ptr<DeviceGeometry> compare_replay_bands(const Record* records, cons
             }
             const auto planned = 4096ull * band.part_count + 320ull * band.vertices +
                 (band.part_count > 1 ? std::min<std::uint64_t>(8u << 20, 64ull * band.vertices) : 0);
-            const size_t bytes = sweep_band ? std::min<std::uint64_t>(planned, arena_cap) : 0;
+            const size_t bytes = !sweep_band ? 0 : programs[i] ? programs[i]->arena_bytes+programs[i]->pool_bytes
+                                                               : std::min<std::uint64_t>(planned, arena_cap);
             const unsigned id = i * 2 + dir;
             if (bytes) {
                 ++tasks;
+                legacy_tasks += !programs[i];
                 stats.replay_largest_vertices = std::max(stats.replay_largest_vertices, band.vertices);
                 stats.replay_largest_workspace = std::max<std::uint64_t>(stats.replay_largest_workspace, bytes);
             }
             if (bytes > SIZE_MAX - sizes[id]) throw std::range_error("CUDA replay scratch prefix overflow");
-            sizes[id + 1] = sizes[id] + bytes;
+            sizes[id + 1] = sizes[id] + (programs[i] ? 0 : bytes);
         }
     }
     stats.coverage_tasks += tasks;
@@ -531,7 +640,7 @@ std::unique_ptr<DeviceGeometry> compare_replay_bands(const Record* records, cons
     const GeometryCounts estimate{unsigned(quick / (2 * sizeof(Point))), unsigned(quick / (2 * sizeof(GeometryRow))), 0};
     std::unique_ptr<DeviceGeometry> result;
     try {
-        if (tasks) result = counted_batches(offsets, task_count, sizes.back(), budget, stats, "CUDA banded coverage",
+        if (legacy_tasks) result = counted_batches(offsets, task_count, sizes.back(), budget, stats, "CUDA banded coverage",
         batch_target, true, [&](SweepBatch batch, unsigned char* work, GeometrySink sink, Status* status) {
             const auto n = batch.stop - batch.first;
             unsigned stride = 1;
@@ -540,25 +649,66 @@ std::unique_ptr<DeviceGeometry> compare_replay_bands(const Record* records, cons
             DeviceBuffer<ReplaySweep> states(std::uint64_t(n) * stride);
             DeviceBuffer<ReplayControl> controls(n);
             DeviceBuffer<unsigned> pending(1);
-            begin_replay_bands<<<n, 32>>>(paths.get(), jobs.get(), subdivisions.get(),
-                minima_offsets.get(), ranks->get(), count, offsets.get(), work, batch.first, batch.stop,
-                batch.base, controls.get(), states.get(), stride, status);
-            check(cudaGetLastError(), "start CUDA band replay");
-            unsigned unfinished;
-            do {
-                pending.clear(1);
-                advance_replay_bands<<<n, 32>>>(controls.get(), states.get(), stride, jobs.get(),
-                    batch.first, batch.stop, sink, status, pending.get());
-                pending.download(&unfinished, 1);
-            } while (unfinished);
+            progress("start-replay",batch.first,task_count,true);
+                begin_replay_bands<<<n,32>>>(paths.get(),jobs.get(),subdivisions.get(),
+                    minima_offsets.get(),ranks->get(),count,offsets.get(),work,batch.first,batch.stop,
+                    batch.base,controls.get(),states.get(),stride,status);
+                check(cudaGetLastError(),"start CUDA band replay");
+                unsigned unfinished;
+                do {
+                    pending.clear(1);
+                    advance_replay_bands<<<n,32>>>(controls.get(),states.get(),stride,jobs.get(),
+                        batch.first,batch.stop,sink,status,pending.get());
+                    pending.download(&unfinished,1);
+                    progress("replay-directions",batch.stop-unfinished,task_count);
+                } while (unfinished);
         }, estimate);
-        else result = std::make_unique<DeviceGeometry>(0, 0);
+        if (tasks != legacy_tasks) {
+            DeviceBuffer<Status> statuses(task_count);
+            statuses.clear(task_count);
+            std::pmr::vector<std::unique_ptr<DeviceGeometry>> outputs(memory);
+            if (result) outputs.push_back(std::move(result));
+            for (unsigned id = 0; id < task_count; ++id) {
+                const auto& band = bands[id/2];
+                const auto& task = band.task;
+                if (!programs[id/2] || (id % 2 ? task.mid == task.end : task.first == task.mid)) continue;
+                ++stats.streamed_directions;
+                stats.replay_largest_edge_pool = std::max<std::uint64_t>(stats.replay_largest_edge_pool, programs[id/2]->pool_bytes);
+                auto part = programs[id/2]->run(id%2,id,band,jobs,paths,statuses.get(),stats);
+                if (!part) check_sweeps(statuses,task_count,stats,"CUDA streamed coverage");
+                outputs.push_back(std::move(part));
+                ++stats.coverage_batches;
+            }
+            if (outputs.size() == 1) result = std::move(outputs.front());
+            else {
+                GeometryCounts size{};
+                for (const auto& part : outputs) {
+                    const auto s = part->size();
+                    if (s.rows > INT_MAX-size.rows || s.vertices > INT_MAX-size.vertices)
+                        throw std::range_error("streamed coverage exceeds packed result range");
+                    size.rows += s.rows; size.vertices += s.vertices; size.holes += s.holes;
+                }
+                result = std::make_unique<DeviceGeometry>(size.rows,size.vertices);
+                result->counts.upload(&size,1);
+                unsigned row = 0, vertex = 0;
+                for (auto& part : outputs) {
+                    const auto s = part->size();
+                    if (s.rows) append_geometry<<<blocks(std::max(s.rows,s.vertices)),256>>>(result->sink(),
+                        part->rows.get(),part->points.get(),s,row,vertex,nullptr);
+                    row += s.rows;
+                    vertex += s.vertices;
+                    part.reset();
+                }
+            }
+        }
+        if (!result) result = std::make_unique<DeviceGeometry>(0, 0);
     } catch (...) {
         stats.coverage_s += elapsed(compute);
         if (stats.status != Status::ok && stats.invalid_task < task_count) {
             const unsigned id = stats.invalid_task;
             const auto& band = bands[id / 2];
-            stats.replay_failure = {band.box, band.vertices, sizes[id + 1] - sizes[id],
+            const auto& p = programs[id/2];
+            stats.replay_failure = {band.box, band.vertices, p ? p->arena_bytes+p->pool_bytes : sizes[id + 1] - sizes[id],
                 band.task.end - band.task.first, band.layer, id % 2, unsigned(stats.status)};
         }
         throw;

@@ -1,6 +1,6 @@
 #pragma once
 
-#include "cuda_exact_geometry.cuh"
+#include "geometry_cycle.hpp"
 
 namespace gdsdiff::cuda_exact {
 
@@ -29,67 +29,8 @@ struct LayerInfo {
     unsigned unsplit_sensitive;
 };
 
-__host__ __device__ bool same_point(Point a, Point b) { return a.x == b.x && a.y == b.y; }
-
-__host__ __device__ bool less_point(Point a, Point b) { return a.x < b.x || (a.x == b.x && a.y < b.y); }
-
-__host__ __device__ unsigned cycle_index(unsigned start, unsigned advance, unsigned n) {
-    if (start & 0x80000000) {
-        start &= 0x7fffffff;
-        return advance <= start ? start - advance : n - (advance - start);
-    }
-    return advance < n - start ? start + advance : advance - (n - start);
-}
-
-__host__ __device__ unsigned least_cycle(PathRef path, bool reverse) {
-    const unsigned n = path.count;
-    unsigned i = 0, j = 1, prefix = 0;
-    while (i < n && j < n && prefix < n) {
-        const unsigned a = cycle_index(i, prefix, n);
-        const unsigned b = cycle_index(j, prefix, n);
-        const auto p = path.points[reverse ? n - 1 - a : a];
-        const auto q = path.points[reverse ? n - 1 - b : b];
-        if (same_point(p, q)) {
-            ++prefix;
-            continue;
-        }
-        if (less_point(p, q)) {
-            j += prefix + 1;
-            if (j <= i) j = i + 1;
-        } else {
-            i += prefix + 1;
-            if (i <= j) i = j + 1;
-        }
-        prefix = 0;
-    }
-    const unsigned start = i < j ? i : j;
-    return reverse ? (n - 1 - start) | 0x80000000 : start;
-}
-
-__host__ __device__ unsigned canonical_cycle(PathRef path) {
-    if (!path.count) return 0;
-    const auto forward = least_cycle(path, false);
-    const auto reverse = least_cycle(path, true);
-    for (unsigned i = 0; i < path.count; ++i) {
-        const auto a = path.points[cycle_index(forward, i, path.count)];
-        const auto b = path.points[cycle_index(reverse, i, path.count)];
-        if (!same_point(a, b)) return less_point(a, b) ? forward : reverse;
-    }
-    return forward;
-}
-
-__device__ Point canonical_point(const Record& record, unsigned i) {
-    return record.path.points[cycle_index(record.cycle, i, record.path.count)];
-}
-
 __device__ int compare_cycles(const Record& a, const Record& b) {
-    const unsigned count = min(a.path.count, b.path.count);
-    for (unsigned i = 0; i < count; ++i) {
-        const auto p = canonical_point(a, i);
-        const auto q = canonical_point(b, i);
-        if (!same_point(p, q)) return less_point(p, q) ? -1 : 1;
-    }
-    return (a.path.count > b.path.count) - (a.path.count < b.path.count);
+    return compare_cycles(a.path, a.cycle, b.path, b.cycle);
 }
 
 __device__ bool equal_records(const Record& a, const Record& b) {
@@ -107,13 +48,6 @@ __device__ bool contact(Box a, Box b) {
 
 __host__ __device__ Box box_union(Box a, Box b) {
     return {min(a.x0, b.x0), min(a.y0, b.y0), max(a.x1, b.x1), max(a.y1, b.y1)};
-}
-
-__device__ int compare_box(Box a, Box b) {
-    if (a.x0 != b.x0) return a.x0 < b.x0 ? -1 : 1;
-    if (a.y0 != b.y0) return a.y0 < b.y0 ? -1 : 1;
-    if (a.x1 != b.x1) return a.x1 < b.x1 ? -1 : 1;
-    return (a.y1 > b.y1) - (a.y1 < b.y1);
 }
 
 __device__ void include_box(Box& a, Box b) {
@@ -155,6 +89,11 @@ __global__ void prepare_records(PolygonInput old, PolygonInput latest, Record* r
     }
     const unsigned layer = input.layer_map[lid];
     const PathRef path{end == begin ? nullptr : input.points + begin, unsigned(end - begin)};
+    if (!hashes) {
+        // The bounded inventory proof already verified every source record.
+        records[id] = {path, input.boxes[index], layer, 0, 0};
+        return;
+    }
     const auto cycle = canonical_cycle(path);
     const auto box = input.boxes[index];
     auto h = mix((std::uint64_t(layer) << 32) | path.count);
@@ -228,7 +167,7 @@ struct InventoryLess {
 
 __global__ void find_surplus(const Record* records, const unsigned* indices, const std::uint64_t* hashes,
                              unsigned count, unsigned old_count, bool hash_order, LayerInfo* layers,
-                             unsigned char* seed, unsigned* delta, unsigned* delta_count) {
+                             unsigned* delta, unsigned* delta_count) {
     const unsigned id = blockIdx.x * blockDim.x + threadIdx.x;
     if (id >= count) return;
     const Record& record = records[indices[id]];
@@ -270,11 +209,7 @@ __global__ void find_surplus(const Record* records, const unsigned* indices, con
     const unsigned surplus = before > after ? before - after : after - before;
     const unsigned begin = atomicAdd(delta_count, surplus);
     atomicAdd(&layers[record.layer].changes, surplus);
-    for (unsigned j = 0; j < surplus; ++j) {
-        const unsigned source = indices[first + j];
-        delta[begin + j] = source;
-        seed[source] = 1;
-    }
+    for (unsigned j = 0; j < surplus; ++j) delta[begin + j] = indices[first + j];
 }
 
 struct InventorySize {
@@ -290,7 +225,7 @@ __global__ void emit_inventory(const Record* records, const unsigned* indices, c
     const unsigned source = indices[id];
     const auto& record = records[source];
     const auto path = record.path;
-    const unsigned first = unsigned(offsets[id]);
+    const unsigned first = offsets ? unsigned(offsets[id]) : source;
     const auto base = path.points[0];
     Int128 area(0);
     for (unsigned i = 0; i < path.count; ++i) {
@@ -306,7 +241,7 @@ __global__ void emit_inventory(const Record* records, const unsigned* indices, c
             atomicExch(invalid, 1u);
             return;
         }
-        points[first + i] = path.points[i];
+        if (points) points[first + i] = path.points[i];
     }
     if (area.hi < 0) area = -area;
     rows[id] = {record.box, area.lo, area.hi, first, path.count, record.layer, unsigned(source >= old_count)};

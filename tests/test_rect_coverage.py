@@ -11,7 +11,20 @@ from gdsdiff.backends.polygon_extract_ctypes import extract_gds_polygons_native
 from gdsdiff.config import LayerSpec
 from gdsdiff.exact_oracle import run_full_exact_oracle
 from gdsdiff.extract import extract_gds_polygons
+from gdsdiff import rect_coverage
 from gdsdiff.rect_coverage import RectCoverageUnsupported, run_cuda_rectangle_coverage_diff
+
+
+def test_rectangle_fragment_capacity_tracks_input_cells(monkeypatch):
+    layer = LayerSpec(1, 0)
+    box = (0, 0, 4, 4)
+    one = rect_coverage._RectComponent(layer, (box,), (), box)
+    pair = rect_coverage._RectComponent(layer, (box,), ((1, 1, 2, 2),), box)
+    assert rect_coverage._fragment_capacity([one], 4096) == 1
+    assert rect_coverage._fragment_capacity([pair], 4096) == 9
+    monkeypatch.setattr(rect_coverage, "_RECT_FRAGMENT_SLOT_LIMIT", 32)
+    with pytest.raises(RectCoverageUnsupported, match="fragment workspace"):
+        rect_coverage._fragment_capacity([pair, pair], 4096)
 
 
 def test_cuda_rectangle_coverage_diff_emits_directional_fragments(tmp_path):

@@ -76,6 +76,47 @@ def test_cuda_matches_checked_fractional_intersections_and_touching_vertices():
     assert results.tasks[0][0].twice_area == 35
 
 
+def test_cuda_preserves_a_rounded_knot_on_a_hidden_horizontal_seam():
+    clip = ((-13, 43), (30, -102), (100, 43))
+    split = [_rect(-100, -102, 100, 0), _rect(-100, 0, 100, 43)]
+    joined = [_rect(-100, -102, 100, 43)]
+    assert same_filled_coverage(split, joined)
+    result = _compare_to_oracle([_task(split, [clip]), _task(joined, [clip])])
+    # Integer sweep output records the crossing of the old internal seam,
+    # even when exact winding would keep the exposed diagonal straight.
+    a, b = result.tasks
+    assert any((0, 0) in row.points for row in a)
+    assert not same_filled_coverage((row.points for row in a), (row.points for row in b))
+
+
+def test_cuda_preserves_rounding_of_near_coincident_edges_without_a_contact():
+    old = ((0, -500), (10, -500), (10, 900), (-1, 765), (0, 0))
+    after = ((0, -500), (10, -500), (10, 900), (-1, 871), (0, 36))
+    assert not same_filled_coverage([old], [after])
+    result = _compare_to_oracle([_task([old], [after]), _task([after], [old])])
+    assert not result.tasks[0] and result.tasks[1]
+
+
+def test_cuda_preserves_overlapping_rounded_coverage_not_even_odd_fill():
+    old = [((8, 1), (12, 2), (14, 8)), ((6, 7), (7, 7), (12, 13)), ((9, 3), (11, 4), (5, 11))]
+    new = [((5, 5), (10, 5), (12, 7)), ((4, 4), (9, 7), (8, 5))]
+    result = _compare_to_oracle([_task(old, new)])
+
+    def winding(points):
+        # The exact rational witness (168/16, 61/16) is strictly inside
+        # two rounded output contours. An even-odd mask loses valid fill.
+        value = 0
+        for (x, y), (u, v) in zip(points, points[1:] + points[:1], strict=True):
+            side = (u-x)*(61-16*y) - (v-y)*(168-16*x)
+            if 16*y <= 61 < 16*v and side > 0:
+                value += 1
+            elif 16*v <= 61 < 16*y and side < 0:
+                value -= 1
+        return value
+
+    assert sum(bool(winding(fragment.points)) for fragment in result.tasks[0]) == 2
+
+
 def test_cuda_matches_checked_bridges_for_diagonal_holes_and_islands():
     outer = ((0, 0), (80, 0), (100, 100), (20, 100))
     inner = ((20, 20), (55, 30), (27, 61))

@@ -2374,8 +2374,8 @@ int gds_metal_context_overlap_pairs(
                 throw std::overflow_error("context overlap pair search count overflow");
             }
             const std::uint64_t total_pairs = component_count * polygon_count;
-            if (total_pairs > static_cast<std::uint64_t>(std::numeric_limits<std::size_t>::max())) {
-                throw std::overflow_error("context overlap pair count exceeds host address space");
+            if (total_pairs > (64u << 20)) {
+                throw std::runtime_error("context overlap search exceeds its bounded pair scan allowance");
             }
             std::lock_guard<std::mutex> lock(g_mutex);
             ensure_pipeline_locked();
@@ -2429,6 +2429,9 @@ int gds_metal_context_overlap_pairs(
             std::uint64_t pair_count = 0;
             for (std::size_t linear = 0; linear < total_pairs_size; ++linear) {
                 pair_count += flags[linear] ? 1 : 0;
+            }
+            if (pair_count > (1u << 20)) {
+                throw std::runtime_error("context overlap exceeds its bounded pair result allowance");
             }
             result->pair_count = pair_count;
             result->metal_kernel_count = 1;

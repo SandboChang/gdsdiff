@@ -5,6 +5,7 @@ import json
 import subprocess
 import sys
 import tempfile
+from fractions import Fraction
 from importlib.metadata import version
 from importlib.resources import files
 from pathlib import Path
@@ -32,8 +33,11 @@ def main() -> int:
         raise RuntimeError(f"gdsdiff did not resolve from site-packages: {package_path}")
     if gdsdiff.__version__ != version("gdsdiff"):
         raise RuntimeError("runtime and distribution versions differ")
-    schema = json.loads(files("gdsdiff").joinpath("schemas/gdsdiff_report-v1.schema.json").read_text(encoding="utf-8"))
-    jsonschema.Draft202012Validator.check_schema(schema)
+    schemas = {}
+    for schema_version in ("v1", "v2"):
+        path = files("gdsdiff").joinpath(f"schemas/gdsdiff_report-{schema_version}.schema.json")
+        schemas[schema_version] = schema = json.loads(path.read_text(encoding="utf-8"))
+        jsonschema.Draft202012Validator.check_schema(schema)
 
     with tempfile.TemporaryDirectory(prefix="gdsdiff-installed-smoke-") as directory:
         root = Path(directory)
@@ -44,12 +48,19 @@ def main() -> int:
         _run((str(before), str(identical), "--backend", "cpu"), 0)
         _run((str(before), str(changed), "--backend", "cpu", "--json-report", str(report)), 1)
         _run((str(root / "missing.gds"), str(changed), "--backend", "cpu"), 2)
-        jsonschema.validate(json.loads(report.read_text(encoding="utf-8")), schema)
-        _check_cpu_hierarchy(root, schema)
+        jsonschema.validate(json.loads(report.read_text(encoding="utf-8")), schemas["v1"])
+        _check_cpu_hierarchy(root, schemas["v1"])
+        output = root / "cpu-rational"
+        _run((str(before), str(changed), "--backend", "cpu", "--coverage-convention", "exact-rational",
+              "--allow-region", "1:0,removal,0,0,16,20,0", "--output-dir", str(output)), 1)
+        rational_report = json.loads((output / "report.json").read_text(encoding="utf-8"))
+        jsonschema.validate(rational_report, schemas["v2"])
+        _check_rational_ring(_coverage_rows(rational_report))
         if args.cpu_audit or args.cuda_exact:
             _check_cpu_audit_oracle(before, changed)
         if args.cuda_exact:
-            _check_cuda_exact(before, changed, root, schema)
+            _check_cuda_exact(before, changed, root, schemas)
+            _check_cuda_fractional(root, schemas["v2"])
     mode = "CPU"
     if args.cuda_exact:
         mode = "CPU and strict CUDA with/without audit"
@@ -129,7 +140,35 @@ def _check_cpu_audit_oracle(before: Path, after: Path) -> None:
         raise RuntimeError("installed CPU audit oracle gave the wrong allowance evidence")
 
 
-def _check_cuda_exact(before: Path, after: Path, root: Path, schema: dict) -> None:
+def _twice_area(area) -> Fraction:
+    if isinstance(area, dict):
+        return sum((Fraction(int(num), int(den)) for num, den in area["twice_dbu2_terms"]), Fraction())
+    return 2 * Fraction(area)
+
+
+def _sidecar_rows(report: dict) -> list[dict]:
+    with Path(report["vertex_sidecar_path"]).open(encoding="utf-8") as sidecar:
+        return [json.loads(line) for line in sidecar]
+
+
+def _coverage_rows(report: dict) -> list[dict]:
+    return [row for row in _sidecar_rows(report) if row["kind"] == "coverage_component"]
+
+
+def _check_rational_ring(coverage: list[dict]) -> None:
+    from gdsdiff._rational_audit import certify_small_partition
+
+    scene = ((1, _rectangle(*_OUTER[0], *_OUTER[1])), (2, _rectangle(*_INNER[0], *_INNER[1])),
+             (4, _rectangle(*_ALLOWANCE)))
+    labels = {"outside-allowance": 2, "allowed": 4}
+    loops = [(labels[row["classification"]], tuple(tuple(map(Fraction, p)) for p in ring))
+             for row in coverage for ring in row["rings_dbu"] if row["direction"] == "coverage_before_only"]
+    areas = certify_small_partition(scene, loops)
+    if len(loops) != 3 or len(coverage) != 2 or (areas[2], areas[4]) != (80, 256):
+        raise RuntimeError("installed rational diff did not emit the clipped ring and its hole")
+
+
+def _check_cuda_exact(before: Path, after: Path, root: Path, schemas: dict) -> None:
     from collections import Counter
 
     from gdsdiff.exact_diff_markdown import _canonical_inventory_points
@@ -138,48 +177,74 @@ def _check_cuda_exact(before: Path, after: Path, root: Path, schema: dict) -> No
         ("inventory_before_only", 1, 0, _canonical_inventory_points(_rectangle(*_OUTER[0], *_OUTER[1]))): 1,
         ("inventory_after_only", 1, 0, _canonical_inventory_points(_rectangle(*_INNER[0], *_INNER[1]))): 1,
     })
-    for audited in (False, True):
-        output = root / ("audited" if audited else "unaudited")
-        options = ("--audit-cpu-oracle",) if audited else ()
+    for legacy, audited in ((False, False), (False, True), (True, False), (True, True)):
+        convention = "legacy-rounded" if legacy else "exact-rational"
+        output = root / f"{convention}-audit-{audited}"
+        options = ("--coverage-convention", "legacy-rounded") if legacy else ()
+        options += ("--audit-cpu-oracle",) if audited else ()
         _run((str(before), str(after), "--backend", "cuda", "--top", "TOP", "--require-gpu-diff",
               "--allow-region", "1:0,removal,0,0,16,20,0", "--output-dir", str(output), *options), 1)
         report = json.loads((output / "report.json").read_text(encoding="utf-8"))
-        jsonschema.validate(report, schema)
+        jsonschema.validate(report, schemas["v1" if legacy else "v2"])
         stages = report["exact_fallback"]
         backend = report["backend"]
+        mode = "cuda-exact-resident" if legacy else "cuda-exact-rational"
+        resident = stages["cuda_resident"]
         if not (report["exact_verification_complete"] and backend["gpu_diff_complete"] and backend["gpu_work_performed"]
-                and not backend["cpu_neutral_fallback"] and stages["mode"] == "cuda-exact-resident"
-                and not stages["failures"] and stages["cuda_resident"]["holes"] == 1
-                and stages["cuda_resident"]["policy_tasks"] > 0):
-            raise RuntimeError("installed CUDA diff did not complete the ring and policy on device")
+                and not backend["cpu_neutral_fallback"] and stages["mode"] == mode
+                and not stages["failures"] and backend["audit_cpu_oracle"] == audited):
+            raise RuntimeError(f"installed {convention} diff did not finish on CUDA")
         layer, = report["layers"]
-        areas = tuple(layer[key] for key in ("old_minus_new_area_dbu2", "new_minus_old_area_dbu2",
-                                             "expected_area_dbu2", "unexpected_area_dbu2"))
-        if areas != ("336", "0", "256", "80"):
+        areas = tuple(_twice_area(layer[key]) for key in ("old_minus_new_area_dbu2", "new_minus_old_area_dbu2",
+                                                         "expected_area_dbu2", "unexpected_area_dbu2"))
+        if areas != (672, 0, 512, 160):
             raise RuntimeError(f"incorrect CUDA directional or allowance areas: {areas}")
-        audit = stages.get("cpu_oracle_audit")
-        if audited:
-            if (audit is None or audit["engine"] != f"gdstk-{gdstk.__version__}-unsplit-checked" or
-                    not all(audit[key] for key in ("match", "coverage_match", "policy_match", "inventory_vertices_match"))):
-                raise RuntimeError(f"installed CUDA audit did not verify the result: {audit}")
-        elif audit is not None:
-            raise RuntimeError("unaudited CUDA comparison unexpectedly ran an audit")
-
-        with Path(report["artifacts"]["vertex_sidecar"]).open(encoding="utf-8") as sidecar:
-            rows = [json.loads(line) for line in sidecar]
+        rows = _sidecar_rows(report)
         coverage = [row for row in rows if row["kind"] == "coverage_component"]
-        if sorted((row["direction"], row["twice_area_dbu2"], tuple(row["bbox_dbu"])) for row in coverage) != [
-            ("coverage_before_only", 160, (16, 0, 20, 20)),
-            ("coverage_before_only", 512, (0, 0, 16, 20)),
-        ]:
-            raise RuntimeError("installed CUDA diff did not emit both clipped pieces")
-        _check_filled_ring(tuple(map(tuple, row["vertices_dbu"])) for row in coverage)
+        if legacy:
+            if resident["holes"] != 1 or not resident["policy_tasks"]:
+                raise RuntimeError("legacy CUDA diff did not compute the hole and policy on device")
+            audit = stages.get("cpu_oracle_audit")
+            if audited:
+                if (audit is None or audit["engine"] != f"gdstk-{gdstk.__version__}-unsplit-checked" or
+                        not all(audit[key] for key in ("match", "coverage_match", "policy_match", "inventory_vertices_match"))):
+                    raise RuntimeError(f"installed legacy CUDA audit did not verify the result: {audit}")
+            elif audit is not None:
+                raise RuntimeError("unaudited legacy CUDA comparison unexpectedly ran an audit")
+            if sorted((row["direction"], row["twice_area_dbu2"], tuple(row["bbox_dbu"])) for row in coverage) != [
+                ("coverage_before_only", 160, (16, 0, 20, 20)),
+                ("coverage_before_only", 512, (0, 0, 16, 20)),
+            ]:
+                raise RuntimeError("installed legacy CUDA diff did not emit both clipped pieces")
+            _check_filled_ring(tuple(map(tuple, row["vertices_dbu"])) for row in coverage)
+        else:
+            if resident["rational"]["holes"] != 1 or stages.get("independent_cpu_audit") != ("passed" if audited else None):
+                raise RuntimeError("installed rational CUDA diff did not preserve holes or audit selection")
+            _check_rational_ring(coverage)
         observed = Counter(
             (row["direction"], row["layer"], row["datatype"], _canonical_inventory_points(tuple(map(tuple, row["vertices_dbu"]))))
             for row in rows if row["kind"] == "source_polygon_inventory"
         )
         if observed != inventory or report["inventory_delta_count"] != 2:
             raise RuntimeError("installed CUDA diff did not retain full source vertex evidence")
+
+
+def _check_cuda_fractional(root: Path, schema: dict) -> None:
+    before = _write_gds(root / "fractional-before.gds", (0, 0), (9, 9))
+    after = root / "fractional-after.gds"
+    library = gdstk.Library(unit=1e-6, precision=1e-6)
+    top = library.new_cell("TOP")
+    top.add(gdstk.Polygon(((1, 1), (11, 2), (1, 10)), layer=1))
+    library.write_gds(after)
+    output = root / "fractional-cuda"
+    _run((str(before), str(after), "--backend", "cuda", "--require-gpu-diff", "--audit-cpu-oracle",
+          "--output-dir", str(output)), 1)
+    report = json.loads((output / "report.json").read_text(encoding="utf-8"))
+    jsonschema.validate(report, schema)
+    if not (report["backend"]["gpu_diff_complete"] and report["exact_fallback"].get("independent_cpu_audit") == "passed"):
+        raise RuntimeError("installed rational CUDA diff did not certify the off-grid case")
+    if not any([9, "9/5"] in ring for row in _coverage_rows(report) for ring in row["rings_dbu"]):
+        raise RuntimeError("installed rational CUDA diff lost the exact crossing at (9, 9/5)")
 
 
 def _run(arguments: tuple[str, ...], expected: int) -> None:

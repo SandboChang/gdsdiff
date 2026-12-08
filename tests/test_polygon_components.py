@@ -29,6 +29,7 @@ from gdsdiff.backends.boundary_loop_ctypes import (
 from gdsdiff.backends.polygon_extract_ctypes import extract_gds_polygons_native
 from gdsdiff.config import LayerSpec
 from gdsdiff.exact_oracle import DiffFragment
+from gdsdiff.extract import extract_gds_polygons
 from gdsdiff.geometry import polygon_bbox, polygon_twice_area
 from gdsdiff import polygon_components as pc
 from gdsdiff.polygon_components import (
@@ -698,6 +699,28 @@ def test_context_expansion_prefers_metal_context_pairs(tmp_path, monkeypatch):
     assert result.stats.context_metal_transferred_bytes == 34
     assert result.stats.context_cuda_kernel_count == 0
     assert len(result.components[0].polygons) == 2
+
+
+def test_cpu_context_pair_fallback_is_bounded(tmp_path, monkeypatch):
+    path = tmp_path / "rect.gds"
+    lib = gdstk.Library(unit=1e-6, precision=1e-6)
+    lib.new_cell("TOP").add(gdstk.rectangle((0, 0), (4, 4), layer=1))
+    lib.write_gds(path)
+    buffer = extract_gds_polygons(path).buffer
+    component = pc.PolygonComponent(LayerSpec(1, 0), (pc.ComponentPolygon("new", 0, pc._fragment_from_buffer(buffer, 0)),))
+    monkeypatch.setattr(pc, "_try_accelerated_context_pairs", lambda *args, **kwargs: None)
+    monkeypatch.setattr(pc, "_CONTEXT_PAIR_LIMIT", 0)
+    with pytest.raises(RuntimeError, match="bounded pair allowance"):
+        add_overlapping_context_to_components(buffer, buffer, (component,))
+
+
+def test_cuda_rejects_context_pair_output_before_materializing_it():
+    if not cuda_ctypes_available():
+        pytest.skip("CUDA ctypes backend is not available")
+    boxes = np.tile(np.asarray((0, 0, 4, 4), dtype=np.int64), (1025, 1))
+    tags = np.zeros(1025, dtype=np.int32)
+    with pytest.raises(CudaCtypesUnavailable, match="bounded pair allowance"):
+        run_cuda_context_overlap_pairs(boxes, tags, tags, boxes, tags, tags)
 
 
 def test_cuda_polygon_component_fragments_clip_new_surplus_against_existing_old_coverage(tmp_path):

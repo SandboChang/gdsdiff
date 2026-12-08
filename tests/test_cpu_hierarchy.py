@@ -171,6 +171,24 @@ def test_cpu_hierarchy_does_not_hide_fractional_rounding_with_a_local_boolean(tm
     assert result is None and "unrounded source fill" in why
 
 
+def test_oversized_cpu_array_refuses_before_expanding_or_opening_the_oracle(tmp_path, monkeypatch):
+    from gdsdiff import _cpu_hierarchy
+    from gdsdiff._recovery_worker import RecoveryResourceError
+
+    def populate(lib, top, side):
+        leaf = lib.new_cell("leaf")
+        leaf.add(_rectangle((0, 0), (2 + side, 2)))
+        top.add(gdstk.Reference(leaf, columns=32000, rows=32000, spacing=(10, 10)))
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("attempted to enumerate a billion placements")
+
+    monkeypatch.setattr(_cpu_hierarchy, "_residual_records", forbidden)
+    config = CompareConfig(*_pair(tmp_path, populate), memory_budget_bytes=256 << 20)
+    with pytest.raises(RecoveryResourceError, match="packed layer 7:3.*no layer was flattened"):
+        _try_cpu_hierarchy(config)
+
+
 @pytest.mark.parametrize("feature", ("path", "angle"))
 def test_unsupported_cpu_stream_input_delegates_to_gdstk(tmp_path, monkeypatch, feature):
     def populate(lib, top, side):
@@ -183,6 +201,8 @@ def test_unsupported_cpu_stream_input_delegates_to_gdstk(tmp_path, monkeypatch, 
 
     inputs = _pair(tmp_path, populate)
     monkeypatch.setattr(api, "_large_reference_inputs", lambda config, **kwargs: True)
+    # Inject the routing decision in the same interpreter as the comparison.
+    monkeypatch.setattr(api, "_isolated_cpu_job", api._cpu_job)
     output = tmp_path / "report.json"
     assert main([*map(str, inputs), "--backend", "cpu", "--quiet", "--json-report", str(output)]) == 1
     report = json.loads(output.read_text())
@@ -253,8 +273,10 @@ def test_gpu_vram_failure_releases_buffers_before_starting_cpu_stream(tmp_path, 
         raise cuda_ctypes.CudaCtypesUnavailable("CUDA error: out of memory")
 
     def in_process(target, *args, worker_memory=None, **kwargs):
-        assert target is _try_cpu_hierarchy
         assert all(ref() is None for ref in buffers)
+        if target is api._cpu_job:
+            return target(*args)
+        assert target is _try_cpu_hierarchy
         events.append("cpu")
         return target(*args, **kwargs)
 

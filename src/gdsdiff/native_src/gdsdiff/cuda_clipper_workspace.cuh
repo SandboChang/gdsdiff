@@ -1,8 +1,11 @@
 #pragma once
 
+#ifdef __CUDACC__
 #include <cuda_runtime.h>
+#endif
 
 #include <cstddef>
+#include <cstdint>
 #include <new>
 #include <type_traits>
 
@@ -17,32 +20,101 @@ enum class Status : unsigned {
     output_exhausted,
 };
 
-// One arena per sweep task. No device heap, exceptions, or process-global scratch.
+#ifdef __CUDACC__
+// Contour nodes must keep their addresses until topology is finished. Dense
+// parts borrow pages from one ledger-charged allocation as needed instead of
+// each reserving its own worst-case arena.
+struct WorkspacePages {
+    unsigned char* bytes;
+    unsigned long long capacity, reserved = 0;
+
+    __device__ size_t remaining() { return capacity - atomicAdd(&reserved, 0ULL); }
+    __device__ unsigned char* take(unsigned long long size) {
+        auto begin = atomicAdd(&reserved, 0ULL);
+        while (begin <= capacity && size <= capacity - begin) {
+            const auto previous = atomicCAS(&reserved, begin, begin + size);
+            if (previous == begin) return bytes + begin;
+            begin = previous;
+        }
+        return nullptr;
+    }
+};
+#elif defined(GDSDIFF_HOST_SWEEP_PAGES)
+struct WorkspacePages {
+    void* context;
+    std::size_t (*available)(void*);
+    unsigned char* (*allocate)(void*, std::size_t);
+
+    std::size_t remaining() { return available(context); }
+    unsigned char* take(std::size_t size) { return allocate(context, size); }
+};
+#endif
+
+// No device heap, exceptions, or process-global scratch.
 struct Workspace {
     unsigned char* bytes;
     size_t capacity;
     size_t used = 0;
     Status status = Status::ok;
+#if defined(__CUDACC__) || defined(GDSDIFF_HOST_SWEEP_PAGES)
+    WorkspacePages* pages = nullptr;
+    size_t retired_bytes = 0;
+#endif
 
     __device__ bool ok() const { return status == Status::ok; }
     __device__ void fail(Status reason) { if (ok()) status = reason; }
+
+#if defined(__CUDACC__) || defined(GDSDIFF_HOST_SWEEP_PAGES)
+    __device__ __noinline__ void* extend(size_t count, size_t item_size) {
+        constexpr size_t page = 65536;
+        if (pages && count <= (SIZE_MAX - page) / item_size) {
+            const auto need = (count * item_size + page - 1) & ~(page - 1);
+            if (auto* block = pages->take(need)) {
+                retired_bytes += used;
+                bytes = block;
+                capacity = need;
+                used = count * item_size;
+                return block;
+            }
+        }
+        fail(Status::workspace_exhausted);
+        return nullptr;
+    }
+#endif
 
     template <class T>
     __device__ T* allocate(size_t count = 1) {
         if (!ok()) return nullptr;
         const auto padding = (0 - used) & (alignof(T) - 1);
-        if (padding > capacity - used) {
+        if (padding > capacity - used || count > (capacity - used - padding) / sizeof(T)) {
+#if defined(__CUDACC__) || defined(GDSDIFF_HOST_SWEEP_PAGES)
+            static_assert(alignof(T) <= 256);
+            return static_cast<T*>(extend(count, sizeof(T)));
+#else
             fail(Status::workspace_exhausted);
             return nullptr;
+#endif
         }
         const auto first = used + padding;
-        if (first > capacity || count > (capacity - first) / sizeof(T)) {
-            fail(Status::workspace_exhausted);
-            return nullptr;
-        }
         auto* result = reinterpret_cast<T*>(bytes + first);
         used = first + count * sizeof(T);
         return result;
+    }
+
+    __device__ size_t total_used() const {
+#if defined(__CUDACC__) || defined(GDSDIFF_HOST_SWEEP_PAGES)
+        return retired_bytes + used;
+#else
+        return used;
+#endif
+    }
+
+    __device__ size_t spare() const {
+#if defined(__CUDACC__) || defined(GDSDIFF_HOST_SWEEP_PAGES)
+        return capacity - used + (pages ? pages->remaining() : 0);
+#else
+        return capacity - used;
+#endif
     }
 
     template <class T, class... Args>
@@ -71,6 +143,7 @@ public:
     Vector& operator=(const Vector&) = delete;
 
     __device__ size_t size() const { return size_; }
+    __device__ size_t capacity() const { return capacity_; }
     __device__ bool empty() const { return !size_; }
     __device__ T* begin() { return data_; }
     __device__ T* end() { return size_ ? data_ + size_ : data_; }

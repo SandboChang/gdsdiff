@@ -10,6 +10,8 @@ from .config import LayerSpec
 from .exact_oracle import DiffFragment, ExactOracleResult, LayerExactDiff
 from .geometry import PolygonBuffer, polygon_bbox, polygon_twice_area
 
+_CONTEXT_PAIR_LIMIT = 1 << 20
+
 
 @dataclass(frozen=True)
 class ComponentPolygon:
@@ -224,6 +226,7 @@ def add_overlapping_context_to_components(
     preferred_accelerator: str | None = None,
     touching: bool = False,
 ) -> PolygonComponentBuildResult:
+    pair_limit = _CONTEXT_PAIR_LIMIT
     context_start = perf_counter()
     old_fragment_cache: dict[int, DiffFragment] = {}
     new_fragment_cache: dict[int, DiffFragment] = {}
@@ -236,6 +239,8 @@ def add_overlapping_context_to_components(
     old_pair_run = _try_accelerated_context_pairs(components, old_buffer, preferred_accelerator=preferred_accelerator, touching=touching)
     new_pair_run = _try_accelerated_context_pairs(components, new_buffer, preferred_accelerator=preferred_accelerator, touching=touching)
     if old_pair_run is not None and new_pair_run is not None:
+        if old_pair_run.pair_count + new_pair_run.pair_count > pair_limit:
+            raise RuntimeError("component context exceeds its bounded pair allowance")
         expanded_polygons = [list(component.polygons) for component in components]
         _append_context_pairs(
             expanded_polygons,
@@ -282,6 +287,8 @@ def add_overlapping_context_to_components(
                 ),
             ),
         )
+    if len(components) * (old_buffer.polygon_count + new_buffer.polygon_count) > (1 << 27):
+        raise RuntimeError("CPU component contact search exceeds its bounded work allowance")
     old_layer_indices = _indices_by_layer_id(old_buffer)
     new_layer_indices = _indices_by_layer_id(new_buffer)
     old_layer_ids = old_buffer.layer_table.index_by_layer
@@ -296,6 +303,9 @@ def add_overlapping_context_to_components(
         new_layer_id = new_layer_ids.get(component.layer)
         for index in _overlapping_layer_indices(old_buffer, old_layer_indices, old_layer_id, component_bbox, touching=touching):
             if index not in old_indices:
+                pair_limit -= 1
+                if pair_limit < 0:
+                    raise RuntimeError("component context exceeds its bounded pair allowance")
                 polygons.append(
                     ComponentPolygon(
                         side="old",
@@ -306,6 +316,9 @@ def add_overlapping_context_to_components(
                 )
         for index in _overlapping_layer_indices(new_buffer, new_layer_indices, new_layer_id, component_bbox, touching=touching):
             if index not in new_indices:
+                pair_limit -= 1
+                if pair_limit < 0:
+                    raise RuntimeError("component context exceeds its bounded pair allowance")
                 polygons.append(
                     ComponentPolygon(
                         side="new",

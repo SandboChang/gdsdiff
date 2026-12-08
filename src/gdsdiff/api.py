@@ -42,6 +42,7 @@ from .exact_oracle import (
     _ALIGNED_SPARSE_MAX_CHANGED,
     _record_layouts_match,
     _run_aligned_sparse_exact_oracle,
+    format_twice_area,
     run_full_exact_oracle,
 )
 from .extract import ExtractionResult, extract_gds_polygons
@@ -50,7 +51,7 @@ from .grid import resolve_comparison_grid
 from .geometry import PolygonBuffer
 from .hierarchy import compare_hierarchy
 from .multiprocessing_support import mark_portable_process_worker, portable_process_context
-from .native import discover_native_capabilities
+from .native import cuda_devices_hidden, discover_native_capabilities
 from .orthogonal_coverage import classify_cuda_orthogonal_allowances, run_cuda_orthogonal_coverage
 from .policy import PolicyClassificationResult, classify_exact_differences
 from .polygon_components import (
@@ -59,9 +60,10 @@ from .polygon_components import (
     build_record_delta_surplus_components,
     exact_result_from_component_quads,
 )
-from .report import CompareReport, build_layer_reports
+from .report import CompareReport, _report_samples_only, build_layer_reports
 from .rect_coverage import RectCoverageUnsupported, run_cuda_rectangle_coverage_diff, run_metal_rectangle_coverage_diff
-from .semantics import Backend, CompareStatus, EvidenceEngine, exit_code_for_status
+from .rational_evidence import RationalExactResult, RationalPolicyResult
+from .semantics import Backend, CompareStatus, CoverageConvention, EvidenceEngine, exit_code_for_status
 from .sparse_coverage import (
     _SparseCandidateMismatch,
     _SparseCoverageDeclined,
@@ -72,7 +74,7 @@ from .sparse_coverage import (
 from .spatial import SpatialIndex
 from .source_edge_diff import exact_result_from_source_edges
 from .surplus_coverage import run_record_delta_surplus_coverage_probe
-from .tiling import CpuTilePrefilterResult, TileConfig, run_cpu_tile_prefilter
+from .tiling import CpuTilePrefilterResult, TileConfig, _tile_assignments_fit, run_cpu_tile_prefilter
 from .windowed_exact import WindowedExactResult, run_windowed_exact_oracle
 from ._recovery_worker import RecoveryResourceError, in_recovery_worker, run_cpu_recovery
 from .windows import CandidateWindow, WindowConfig, build_candidate_windows
@@ -82,8 +84,8 @@ from .windows import CandidateWindow, WindowConfig, build_candidate_windows
 class CompareRunResult:
     status: CompareStatus
     report: CompareReport
-    exact_result: ExactOracleResult
-    policy_result: PolicyClassificationResult
+    exact_result: ExactOracleResult | RationalExactResult
+    policy_result: PolicyClassificationResult | RationalPolicyResult
     prefilter: CpuTilePrefilterResult
     windows: tuple[CandidateWindow, ...]
     artifacts: dict[str, str] = field(default_factory=dict)
@@ -110,6 +112,20 @@ class _FullExactVerification:
 
 class _GpuComparisonUnavailable(RuntimeError):
     pass
+
+
+class _CpuFallbackNeeded(Exception):
+    """Unwind the entire accelerator stack before opening the CPU inputs."""
+
+
+def _bounded_policy(exact, regions, *, failure_policy):
+    # Whole-layer classification just labels the existing components. Bbox
+    # masks can instead create a large Boolean even with tiny input files.
+    if not in_recovery_worker() and any(not region.whole_layer for region in regions) and any(
+        row.old_minus_new or row.new_minus_old for row in exact.layers
+    ):
+        return run_cpu_recovery(classify_exact_differences, exact, regions, failure_policy=failure_policy)
+    return classify_exact_differences(exact, regions, failure_policy=failure_policy)
 
 
 @dataclass(frozen=True)
@@ -182,13 +198,30 @@ def compare_gds_files(
     _cli_report_only: bool = False,
 ) -> CompareRunResult:
     start = perf_counter()
+    if config.require_gpu_diff and config.coverage_convention == CoverageConvention.AUTO:
+        config = replace(config, coverage_convention=CoverageConvention.EXACT_RATIONAL)
+    if config.coverage_convention == CoverageConvention.EXACT_RATIONAL:
+        if (exact or verify_exact_after_fast or use_structural_guard or use_native_geometry_guard or
+                exact_component_backend != "none" or not use_fast_shortcuts):
+            raise ValueError("exact-rational coverage cannot use legacy oracle, component, or prefilter options")
+        from ._rational_diff import compare_rational
+
+        result = compare_rational(config,exact_diff_markdown_path=exact_diff_markdown_path,markdown_path=markdown_path,
+                                  diff_gds_path=diff_gds_path,audit_cpu_oracle=audit_cpu_oracle,report_only=_cli_report_only,
+                                  command=command,start=start)
+        if json_report_path is not None:
+            artifacts = result.artifacts | {"json_report": str(json_report_path)}
+            report = replace(result.report,artifacts=artifacts)
+            report.write_json(json_report_path)
+            result = replace(result,report=report,artifacts=artifacts)
+        return result
     exact = exact or config.evidence_engine == EvidenceEngine.GDSTK_ORACLE
     if config.require_gpu and exact:
         raise ValueError("require_gpu cannot be combined with exact CPU-only comparison")
     if config.require_gpu_diff and (exact or use_structural_guard or use_native_geometry_guard
                                     or exact_component_backend != "none" or verify_exact_after_fast):
         raise ValueError("require_gpu_diff cannot use CPU-only evidence or prefilter options")
-    with _collect_boolean_diagnostics() as diagnostics:
+    with _collect_boolean_diagnostics() as diagnostics, _report_samples_only(_cli_report_only):
         if config.require_gpu_diff:
             from .cuda_diff import _compare_cuda_exact
 
@@ -199,8 +232,7 @@ def compare_gds_files(
         else:
             backend_info = _select_backend(config, exact=exact)
             try:
-                result = _compare_gds_files(
-                    config,
+                options = dict(
                     backend_info=backend_info,
                     diff_gds_path=diff_gds_path,
                     markdown_path=markdown_path,
@@ -215,6 +247,7 @@ def compare_gds_files(
                     command=command,
                     start=start,
                 )
+                result = _admitted_compare(config, options, _cli_report_only)
             except (_BooleanEvidenceError, RecoveryResourceError) as exc:
                 result = _incomplete_boolean_comparison(
                     config, exc, backend_info=backend_info | {"exact_mode": exact}, command=command, start=start,
@@ -231,6 +264,114 @@ def compare_gds_files(
     if json_report_path is not None:
         report.write_json(json_report_path)
     return replace(result, report=report, artifacts=artifacts)
+
+
+def _cpu_job(config, options, report_only, failures=None):
+    with _report_samples_only(report_only):
+        result = _bounded_cpu_attempt(config, options, report_only, failures)
+    if report_only:
+        return replace(result, exact_result=ExactOracleResult(()), policy_result=replace(result.policy_result, layers=()),
+                       prefilter=CpuTilePrefilterResult(()), windows=())
+    return result
+
+
+def _bounded_cpu_attempt(config, options, report_only, failures):
+    result = None
+    refusal = None
+    try:
+        if failures is None:
+            try:
+                result = _compare_gds_files(config, **options)
+            except _CpuFallbackNeeded as exc:
+                failures = exc.args[0]
+        if failures is not None:
+            result = _finish_cpu_fallback(config, options["backend_info"], **failures)
+    except RecoveryResourceError as exc:
+        refusal = RecoveryResourceError(str(exc))
+    if result is not None and result.report.exact_verification_complete:
+        return result
+    # Only production CPU comparison can choose the portable checked
+    # replay. The explicit GDSTK reference and opt-in audit stay independent.
+    if (not options["exact"] and not options["audit_cpu_oracle"]
+            and options["exact_component_backend"] in {"none", "gdstk", "gdstk-full"}
+            and (config.memory_budget_bytes is None or config.memory_budget_bytes >= (384 << 20))
+            and _large_reference_inputs(config, conservative=True)):
+        from ._cpu_streamed import _run_cpu_streamed_comparison
+        from .backends.cpu_streamed import CpuStreamUnavailable
+        from sqlite3 import Error as SqlError
+
+        try:
+            return _run_cpu_streamed_comparison(config, options, report_only, result)
+        except (CpuStreamUnavailable, RecoveryResourceError, SqlError) as exc:
+            if refusal is None and result is not None:
+                report = replace(result.report, exact_fallback=result.report.exact_fallback |
+                                 {"cpu_streamed": {"used": False, "failure": str(exc)}})
+                return replace(result, report=report)
+            raise RecoveryResourceError(f"{refusal}; bounded CPU replay: {exc}") from None
+    if refusal is not None:
+        raise refusal
+    return result
+
+
+def _isolated_cpu_job(config, options, report_only, failures=None):
+    memory = {}
+    try:
+        result = run_cpu_recovery(_cpu_job, config, options, report_only, failures,
+                                  limit=config.memory_budget_bytes, worker_memory=memory)
+    except (RecoveryResourceError, _BooleanEvidenceError) as exc:
+        exc.comparison_worker = memory
+        if failures:
+            exc.prior_failures = failures["failures"]
+        raise
+    return replace(result, report=replace(result.report, memory=(result.report.memory or {}) |
+                                          {"cpu_comparison_worker": memory}))
+
+
+def _admitted_compare(config, options, report_only):
+    from ._cpu_reference import _large_reference_inputs as expanded_input
+
+    backend = options["backend_info"]["name"]
+    component = str(options["exact_component_backend"] or "none").strip().lower()
+    gpu_component = component.startswith(("cuda-", "metal-"))
+    if backend == "cpu" and not gpu_component:
+        return _isolated_cpu_job(config, options, report_only)
+    if config.memory_budget_bytes is not None or expanded_input(config, conservative=True):
+        if gpu_component and not component.endswith("-fallback"):
+            raise RecoveryResourceError(f"{component} cannot admit this selection within the bounded host workspace")
+        if backend == "cuda" and not options["exact"] and not (
+            options["use_structural_guard"] or options["use_native_geometry_guard"] or
+            options["exact_component_backend"] != "none" or not options["use_fast_shortcuts"]
+        ):
+            from .cuda_diff import _compare_cuda_exact
+
+            result = _compare_cuda_exact(config, report_only=report_only, audit_cpu_oracle=options["audit_cpu_oracle"]
+                                         or options["verify_exact_after_fast"], **{k: options[k] for k in (
+                                             "diff_gds_path", "markdown_path", "exact_diff_markdown_path", "command", "start")})
+            if result.report.exact_verification_complete or result.status == CompareStatus.INTERNAL_MISMATCH:
+                return result
+            attempt = result.report.exact_fallback
+            failures = list(attempt["failures"])
+            del result
+        else:
+            attempt = None
+            failures = [{"stage": "input-admission", "reason": "expanded inputs exceed the in-memory accelerator route"}]
+        details = {k: options[k] for k in ("start", "command", "diff_gds_path", "markdown_path", "exact_diff_markdown_path")}
+        try:
+            result = _isolated_cpu_job(config, options, report_only, details | {"failures": failures, "timings": {}})
+        except (RecoveryResourceError, _BooleanEvidenceError) as exc:
+            exc.bounded_gpu_attempt = attempt
+            raise
+        if attempt is not None:
+            result = replace(result, report=replace(result.report,
+                             exact_fallback=result.report.exact_fallback | {"bounded_gpu_attempt": attempt}))
+        return result
+    try:
+        return _compare_gds_files(config, **options)
+    except _CpuFallbackNeeded as exc:
+        detail = exc.args[0]
+    # Outside the exception handler: its traceback owned every intermediate
+    # parser, coverage and cache object, not only the named input buffers.
+    return _isolated_cpu_job(config, options, report_only, detail)
 
 
 def _compare_gds_files(
@@ -459,7 +600,9 @@ def _compare_gds_files(
         tile_config = TileConfig(tile_size=config.tile_size)
         prefilter_start = perf_counter()
         prefilter_failure = None
+        failure_stage = "gpu-tile-prefilter"
         try:
+            _admit_tile_prefilter(config, (old_extraction.buffer, new_extraction.buffer), tile_config)
             prefilter = _run_tile_prefilter(
                 backend_info,
                 old_extraction.buffer,
@@ -470,15 +613,31 @@ def _compare_gds_files(
             )
         except _GpuComparisonUnavailable as exc:
             prefilter_failure = str(exc) or type(exc).__name__
+        except RecoveryResourceError as exc:
+            prefilter_failure = str(exc)
+            failure_stage = "tile-prefilter-admission"
         if prefilter_failure is not None:
             # Don't retain flattened inputs (or their traceback) while the
             # production CPU fallback opens its own streamed index.
             del old_extraction, new_extraction, old_canonical_ids, new_canonical_ids, cached_geometry
             old_cached = new_cached = None
+            failure = {"stage": failure_stage, "reason": prefilter_failure}
+            if backend_info["name"] == "cpu":
+                # The optional tiling index can be larger than the exact
+                # layer sweep. Retry without tiles under the same worker cap.
+                completed = _compare_gds_files(
+                    config, backend_info=backend_info, exact=True, verify_exact_after_fast=False,
+                    audit_cpu_oracle=False, use_fast_shortcuts=False, use_structural_guard=False,
+                    use_native_geometry_guard=False, exact_component_backend=exact_component_backend,
+                    command=command, start=start, **output_paths,
+                )
+                report = replace(completed.report, exact_fallback=completed.report.exact_fallback |
+                                 {"tile_prefilter_admission": failure})
+                return replace(completed, report=report)
             return _gpu_failure_cpu_fallback(
                 config,
                 backend_info,
-                failures=[{"stage": "gpu-tile-prefilter", "reason": prefilter_failure}],
+                failures=[failure],
                 timings=timings,
                 warnings=_release_polygon_gpu(backend_info.get("name"), timings),
                 command=command,
@@ -502,7 +661,8 @@ def _compare_gds_files(
         if _should_use_layer_exact(backend_info, old_extraction.buffer, new_extraction.buffer, windows):
             candidate_layers = tuple(sorted({window.layer for window in windows}))
             exact_oracle_start = perf_counter()
-            exact_result = run_full_exact_oracle(old_extraction.buffer, new_extraction.buffer, layers=set(candidate_layers))
+            exact_result = run_cpu_recovery(run_full_exact_oracle, old_extraction.buffer, new_extraction.buffer,
+                                            layers=set(candidate_layers))
             timings["exact_oracle_s"] = perf_counter() - exact_oracle_start
             windowed = WindowedExactResult(exact_result.layers, escalated_layers=candidate_layers)
             exact_fallback = {
@@ -513,13 +673,13 @@ def _compare_gds_files(
             }
         else:
             exact_oracle_start = perf_counter()
-            windowed = run_windowed_exact_oracle(
-                old_extraction.buffer,
-                new_extraction.buffer,
-                windows,
-                old_index=old_index,
-                new_index=new_index,
-            )
+            if windows and backend_info["name"] != "cpu" and not in_recovery_worker():
+                # Rebuild the indexes under the worker limit, rather than
+                # also serializing their Python bbox dictionaries.
+                windowed = run_cpu_recovery(run_windowed_exact_oracle, old_extraction.buffer, new_extraction.buffer, windows)
+            else:
+                windowed = run_windowed_exact_oracle(old_extraction.buffer, new_extraction.buffer, windows,
+                                                     old_index=old_index, new_index=new_index)
             timings["exact_oracle_s"] = perf_counter() - exact_oracle_start
             exact_result = windowed.exact_result
             exact_fallback = {
@@ -537,7 +697,7 @@ def _compare_gds_files(
                 )
         if config.geometry_cache_dir is not None:
             pair_cache_start = perf_counter()
-            pair_cache_policy = classify_exact_differences(
+            pair_cache_policy = _bounded_policy(
                 exact_result,
                 config.allowed_regions,
                 failure_policy=config.failure_policy,
@@ -559,7 +719,7 @@ def _compare_gds_files(
             if pair_cache_key is not None:
                 timings["pair_verdict_cache_key"] = pair_cache_key
         if verify_exact_after_fast and not exact_verification_complete:
-            geometry_policy_result = classify_exact_differences(
+            geometry_policy_result = _bounded_policy(
                 exact_result,
                 config.allowed_regions,
                 failure_policy=config.failure_policy,
@@ -592,7 +752,7 @@ def _compare_gds_files(
             }
     timings["exact_s"] = perf_counter() - start - timings["extract_s"]
 
-    policy_result = layered_reference.policy_result if layered_reference is not None else classify_exact_differences(
+    policy_result = layered_reference.policy_result if layered_reference is not None else _bounded_policy(
         exact_result,
         config.allowed_regions,
         failure_policy=config.failure_policy,
@@ -667,10 +827,7 @@ def _compare_gds_files(
         exact_fallback=exact_fallback,
         layers=layer_reports,
         allowed_policy=policy_result.effective_policy,
-        unexpected_summary={
-            "expected_area_dbu2": policy_result.to_json()["expected_area_dbu2"],
-            "unexpected_area_dbu2": policy_result.to_json()["unexpected_area_dbu2"],
-        },
+        unexpected_summary=_policy_area_summary(policy_result),
         timings=timings,
         warnings=warnings,
         artifacts=artifacts,
@@ -691,7 +848,7 @@ def _compare_gds_files(
 
 def _incomplete_boolean_comparison(
     config: CompareConfig,
-    failure: _BooleanEvidenceError,
+    failure: _BooleanEvidenceError | RecoveryResourceError,
     *,
     backend_info: dict[str, object],
     command: tuple[str, ...],
@@ -730,8 +887,10 @@ def _incomplete_boolean_comparison(
         prefilter=prefilter.to_json(),
         exact_fallback={
             "mode": "gdstk-boolean-failed", "window_count": 0, "escalated_layers": [],
-            "failures": [{"stage": failure.stage, "reason": str(failure)}],
+            "failures": [*getattr(failure, "prior_failures", ()), {"stage": failure.stage, "reason": str(failure)}],
+            **({"bounded_gpu_attempt": failure.bounded_gpu_attempt} if getattr(failure, "bounded_gpu_attempt", None) else {}),
         },
+        memory={"cpu_comparison_worker": failure.comparison_worker} if hasattr(failure, "comparison_worker") else {},
         allowed_policy=policy_result.effective_policy,
         timings=timings,
         errors=(reason,),
@@ -980,10 +1139,7 @@ def _try_native_structural_guard_path(
         exact_fallback=exact_fallback,
         layers=layers,
         allowed_policy=policy_result.effective_policy,
-        unexpected_summary={
-            "expected_area_dbu2": policy_result.to_json()["expected_area_dbu2"],
-            "unexpected_area_dbu2": policy_result.to_json()["unexpected_area_dbu2"],
-        },
+        unexpected_summary=_policy_area_summary(policy_result),
         timings=timings,
         warnings=warnings,
         artifacts=artifacts,
@@ -1146,10 +1302,7 @@ def _try_native_geometry_guard_path(
         exact_fallback=exact_fallback,
         layers=layers,
         allowed_policy=policy_result.effective_policy,
-        unexpected_summary={
-            "expected_area_dbu2": policy_result.to_json()["expected_area_dbu2"],
-            "unexpected_area_dbu2": policy_result.to_json()["unexpected_area_dbu2"],
-        },
+        unexpected_summary=_policy_area_summary(policy_result),
         timings=timings,
         warnings=warnings,
         artifacts=artifacts,
@@ -1168,7 +1321,22 @@ def _try_native_geometry_guard_path(
     )
 
 
-def _gpu_failure_cpu_fallback(
+def _gpu_failure_cpu_fallback(config, backend_info, **detail):
+    if in_recovery_worker():
+        return _finish_cpu_fallback(config, backend_info, **detail)
+    from types import SimpleNamespace
+
+    delta = detail.get("record_delta")
+    if delta is not None:
+        detail["record_delta"] = SimpleNamespace(accelerator=_record_delta_accelerator(delta), **{
+            k: getattr(delta, k, 0) for k in ("cuda_kernel_count", "metal_kernel_count",
+                                             "cuda_event_elapsed_s", "metal_event_elapsed_s")})
+    if detail.get("cpu_failure") is not None:
+        detail["cpu_failure"] = RuntimeError(str(detail["cpu_failure"]) or type(detail["cpu_failure"]).__name__)
+    raise _CpuFallbackNeeded(detail) from None
+
+
+def _finish_cpu_fallback(
     config: CompareConfig,
     backend_info: dict[str, object],
     *,
@@ -1275,7 +1443,6 @@ def _gpu_failure_cpu_fallback(
         artifacts["markdown"] = str(markdown_path)
 
     prefilter = CpuTilePrefilterResult(candidate_tiles=())
-    policy_summary = policy_result.to_json()
     timings["total_s"] = perf_counter() - start
     report = CompareReport(
         status=status,
@@ -1314,7 +1481,7 @@ def _gpu_failure_cpu_fallback(
         | ({"cpu_hierarchy": hierarchy} if hierarchy is not None else {}),
         layers=layers,
         allowed_policy=policy_result.effective_policy,
-        unexpected_summary={key: policy_summary[key] for key in ("expected_area_dbu2", "unexpected_area_dbu2")},
+        unexpected_summary=_policy_area_summary(policy_result),
         timings=timings,
         warnings=warnings,
         errors=warnings if status == CompareStatus.INCOMPLETE_EVIDENCE else (),
@@ -1858,7 +2025,7 @@ def _try_gpu_polygon_evidence_path(
         if layer_exact_status is not None:
             policy_start = perf_counter()
             try:
-                policy_result = orthogonal_policy if orthogonal_policy is not None else classify_exact_differences(
+                policy_result = orthogonal_policy if orthogonal_policy is not None else _bounded_policy(
                     exact_result, config.allowed_regions, failure_policy=config.failure_policy,
                 )
             except _BooleanEvidenceError as exc:
@@ -2312,10 +2479,7 @@ def _try_gpu_polygon_evidence_path(
         exact_fallback=exact_fallback,
         layers=layers,
         allowed_policy=policy_result.effective_policy,
-        unexpected_summary={
-            "expected_area_dbu2": policy_result.to_json()["expected_area_dbu2"],
-            "unexpected_area_dbu2": policy_result.to_json()["unexpected_area_dbu2"],
-        },
+        unexpected_summary=_policy_area_summary(policy_result),
         timings=timings,
         warnings=warnings,
         errors=warnings if native_oracle_audit_failed or (
@@ -2887,10 +3051,7 @@ def _try_pair_verdict_cache_path(
         exact_fallback=exact_fallback,
         layers=layers,
         allowed_policy=policy_result.effective_policy,
-        unexpected_summary={
-            "expected_area_dbu2": policy_result.to_json()["expected_area_dbu2"],
-            "unexpected_area_dbu2": policy_result.to_json()["unexpected_area_dbu2"],
-        },
+        unexpected_summary=_policy_area_summary(policy_result),
         timings=timings,
         warnings=warnings,
         artifacts=artifacts,
@@ -2986,10 +3147,7 @@ def _try_cuda_hierarchy_fast_path(
         },
         layers=layer_reports,
         allowed_policy=policy_result.effective_policy,
-        unexpected_summary={
-            "expected_area_dbu2": policy_result.to_json()["expected_area_dbu2"],
-            "unexpected_area_dbu2": policy_result.to_json()["unexpected_area_dbu2"],
-        },
+        unexpected_summary=_policy_area_summary(policy_result),
         timings=timings,
         warnings=warnings,
         artifacts=artifacts,
@@ -3119,10 +3277,7 @@ def _try_accelerated_byte_identity_fast_path(
         exact_fallback=exact_fallback,
         layers=layers,
         allowed_policy=policy_result.effective_policy,
-        unexpected_summary={
-            "expected_area_dbu2": policy_result.to_json()["expected_area_dbu2"],
-            "unexpected_area_dbu2": policy_result.to_json()["unexpected_area_dbu2"],
-        },
+        unexpected_summary=_policy_area_summary(policy_result),
         timings=timings,
         warnings=warnings,
         artifacts=artifacts,
@@ -3331,7 +3486,7 @@ def _run_normal_cpu_verification(config, *, large_input=False, isolate_oracle=Fa
             from ._cpu_hierarchy import _try_cpu_hierarchy
 
             reference, decline = run_cpu_recovery(_try_cpu_hierarchy, config, worker_memory=stream_memory)
-        except (ImportError, RecoveryResourceError) as exc:
+        except ImportError as exc:
             reference, decline = None, str(exc)
         hierarchy = {"used": reference is not None, "worker": stream_memory}
         if reference is not None:
@@ -3459,6 +3614,7 @@ def _select_backend(config: CompareConfig, *, exact: bool = False) -> dict[str, 
     capabilities = discover_native_capabilities()
     if (
         not exact
+        and not cuda_devices_hidden()
         and not capabilities.cuda_available
         and capabilities.nvcc_available
         and (requested == Backend.CUDA or (requested == Backend.AUTO and config.require_gpu))
@@ -3532,6 +3688,17 @@ def _run_tile_prefilter(
     except Exception:
         pass
     return run_cpu_tile_prefilter(old_buffer, old_canonical_ids, new_buffer, new_canonical_ids, tile_config)
+
+
+def _admit_tile_prefilter(config, buffers, tile_config):
+    from ._host_memory import available_host_bytes
+
+    free = available_host_bytes()
+    cap = min(2 << 30, config.memory_budget_bytes or (2 << 30), free - free // 8)
+    # Native scratch and the returned Python tiles/windows may overlap.
+    limit = cap // 2048
+    if not _tile_assignments_fit(buffers, tile_config, limit):
+        raise RecoveryResourceError(f"tile-prefilter expansion exceeds its {limit:,}-assignment allowance")
 
 
 def _should_use_layer_exact(
@@ -3627,12 +3794,17 @@ def _record_exact_markdown_artifacts(
         artifacts["vertex_sidecar"] = str(written.vertex_sidecar_path)
 
 
+def _policy_area_summary(policy_result: PolicyClassificationResult) -> dict[str, str]:
+    return {"expected_area_dbu2": format_twice_area(policy_result.expected_twice_area),
+            "unexpected_area_dbu2": format_twice_area(policy_result.unexpected_twice_area)}
+
+
 def _coverage_component_count(policy_result: PolicyClassificationResult) -> int:
-    return sum(len(layer.components) for layer in policy_result.layers)
+    return sum(len(layer.expected_components) + len(layer.unexpected_components) for layer in policy_result.layers)
 
 
 def _coverage_twice_area(policy_result: PolicyClassificationResult) -> int:
-    return sum(component.twice_area for layer in policy_result.layers for component in layer.components)
+    return policy_result.expected_twice_area + policy_result.unexpected_twice_area
 
 
 def _neutral_compare_status(

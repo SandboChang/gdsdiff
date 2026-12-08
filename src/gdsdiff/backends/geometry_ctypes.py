@@ -1,13 +1,12 @@
 from __future__ import annotations
 
 import ctypes
-import subprocess
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
 
 from ..config import LayerSpec
-from ..native_cache import ensure_cached_native_library
+from ..native_cache import ensure_cached_native_library, run_native_compiler
 
 
 class GeometryCtypesUnavailable(RuntimeError):
@@ -232,7 +231,7 @@ def _build_library(path: Path) -> None:
         str(path),
     ]
     try:
-        completed = subprocess.run(command, check=False, text=True, capture_output=True)
+        completed = run_native_compiler(command)
     except FileNotFoundError as exc:
         raise GeometryCtypesUnavailable("g++ is not available") from exc
     if completed.returncode != 0:

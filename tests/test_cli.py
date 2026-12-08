@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
 from importlib.metadata import version
@@ -18,6 +19,29 @@ def test_cli_version_matches_distribution():
     )
     assert completed.returncode == 0
     assert completed.stdout.strip() == f"gdsdiff {version('gdsdiff')}"
+
+
+@pytest.mark.parametrize(
+    ("standalone", "override", "inside", "after"),
+    [(True, None, "1", None), (True, "OPENBLAS_NUM_THREADS", "3", "3"),
+     (True, "OMP_NUM_THREADS", None, None), (False, None, None, None)],
+)
+def test_cli_initial_import_respects_blas_settings(standalone, override, inside, after):
+    env = os.environ.copy()
+    for name in ("OPENBLAS_NUM_THREADS", "OPENBLAS_DEFAULT_NUM_THREADS", "GOTO_NUM_THREADS", "OMP_NUM_THREADS"):
+        env.pop(name, None)
+    if override:
+        env[override] = "3"
+    script = f"""
+import os, sys
+from gdsdiff.cli import _command_blas_default
+assert "numpy" not in sys.modules
+with _command_blas_default({standalone!r}):
+    assert os.environ.get("OPENBLAS_NUM_THREADS") == {inside!r}
+assert os.environ.get("OPENBLAS_NUM_THREADS") == {after!r}
+"""
+    completed = subprocess.run([sys.executable, "-c", script], env=env, capture_output=True, text=True)
+    assert completed.returncode == 0, completed.stderr
 
 
 def _write_pair(tmp_path):

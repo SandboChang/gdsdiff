@@ -31,4 +31,4 @@ def _installed_distribution_version(distribution_name: str, fallback: str) -> st
     return fallback
 
 
-__version__ = _installed_distribution_version("gdsdiff", "0.4.0")
+__version__ = _installed_distribution_version("gdsdiff", "0.5.0")

@@ -42,9 +42,21 @@ print(result.status, result.exit_code, result.report.backend["gpu_work_performed
 Use `require_gpu_diff=True` with `backend="cuda"` or `"auto"` to require the
 comparison itself to stay on CUDA after input normalization. Unlike
 `require_gpu=True`, it does not allow CPU geometry fallback; check
-`result.report.backend["gpu_diff_complete"]`. For the independent CPU audit
-of this strict CUDA path, install `gdsdiff[cuda-audit]` or use an already
-qualified GDSTK version (1.0.1 or 1.0.2).
+`result.report.backend["gpu_diff_complete"]`. For an independent audit of
+legacy-rounded CUDA evidence, install `gdsdiff[cuda-audit]` or use an
+already qualified GDSTK version (1.0.1 or 1.0.2). Rational CUDA audits use a
+separate exact check limited to small scenes.
+
+Strict CUDA defaults to order-independent `exact-rational` coverage.
+`CompareConfig(..., coverage_convention="exact-rational")` selects it
+explicitly, including for CPU comparisons. It uses `RationalExactResult` and
+`RationalPolicyResult`. Each `RationalComponent` has an exterior and zero or
+more holes in `rings`, with Python integers or `fractions.Fraction` DBU
+coordinates. The union of each direction's components gives its complete
+filled difference; components may be subdivided at an allowance boundary.
+The report uses `RationalArea` terms rather than rounded area strings. Use
+the CLI artifacts when the complete Python geometry cannot fit the admitted
+host budget. `CoverageConvention.LEGACY_ROUNDED` keeps the old result types.
 
 In strict mode, `CompareConfig(..., memory_budget_bytes=limit)` bounds live
 comparator-owned host and CUDA allocations separately. Host admission includes

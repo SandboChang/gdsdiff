@@ -12,10 +12,33 @@ import uuid
 from contextlib import contextmanager
 from functools import lru_cache
 from pathlib import Path
+from tempfile import TemporaryFile
+from threading import Lock
 from typing import Callable, Iterable, Iterator
 
 
 ENV_NATIVE_CACHE_DIR = "GDSDIFF_NATIVE_CACHE_DIR"
+_COMPILER_SLOT = Lock()
+
+
+def run_native_compiler(command, *, env=None) -> subprocess.CompletedProcess[str]:
+    """Limit cold toolchain processes before exec, separately from geometry work."""
+    from ._host_memory import available_host_bytes
+
+    with _COMPILER_SLOT:
+        free = available_host_bytes()
+        limit = min(4 << 30, free - free // 8)
+        if not limit:
+            return subprocess.CompletedProcess(command, 71, "", "no host allowance for cold backend preparation")
+        print(f"gdsdiff: preparing uncached native backend with {Path(command[0]).name} "
+              f"(compiler process limit {limit} bytes); this is a build, not a geometry sweep",
+              file=sys.stderr, flush=True)
+        bootstrap = Path(__file__).with_name("_host_memory.py")
+        with TemporaryFile() as log:
+            job = subprocess.run([sys.executable, "-B", str(bootstrap), str(limit), "--exec", *command],
+                                 check=False, stdout=log, stderr=log, env=env)
+            log.seek(max(0, log.tell() - 4096))
+            return subprocess.CompletedProcess(command, job.returncode, "", log.read().decode(errors="replace"))
 
 
 def cached_native_library_path(filename: str) -> Path:

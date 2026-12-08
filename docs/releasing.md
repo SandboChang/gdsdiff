@@ -43,8 +43,10 @@ repository or an Actions secret.
   ```
 
   Run outside the source checkout using absolute paths. The smoke test
-  verifies the ring, allowance clipping, and source inventory with and
-  without the CPU audit. CUDA unavailability is a failure, not a skip.
+  checks the default rational and explicit legacy conventions, including the
+  ring, allowance clipping, and source inventory with and without an audit.
+  It also checks an off-grid crossing. CUDA unavailability is a failure,
+  not a skip.
 
 ## After publication is authorized
 

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 import sys
 from pathlib import Path
 
@@ -106,6 +107,20 @@ def test_native_cache_path_uses_branded_external_override(monkeypatch, tmp_path)
 
     assert path.parent.parent == tmp_path
     assert path.name == "_probe.so"
+
+
+def test_strict_cuda_cache_keys_include_all_local_headers(monkeypatch):
+    from gdsdiff.backends import cuda_exact
+
+    monkeypatch.setattr(cuda_exact, "_cuda_build_key", lambda: ("nvcc",))
+    _, sources = cuda_exact._build_contract()
+    covered = {path.resolve() for path in sources}
+    included = {
+        (path.parent / name).resolve()
+        for path in sources
+        for name in re.findall(r'^\s*#\s*include\s*"([^"]+)"', path.read_text(encoding="utf-8"), re.MULTILINE)
+    }
+    assert included <= covered
 
 
 def test_cuda_architecture_honors_legacy_fallback(monkeypatch):

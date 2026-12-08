@@ -3,18 +3,34 @@ from __future__ import annotations
 import json
 import os
 import tempfile
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field
+from heapq import nsmallest
+from itertools import chain
 from pathlib import Path
 from typing import Any
 
 from .config import LayerSpec
 from ._version import __version__
 from .exact_oracle import ExactOracleResult, format_twice_area
-from .policy import PolicyClassificationResult
+from .policy import PolicyClassificationResult, _component_sort_key
+from .rational_evidence import RationalArea
 from .semantics import CompareStatus, FailurePolicy, exit_code_for_status
 
 REPORT_SCHEMA_VERSION = "gdsdiff-report-v1"
+RATIONAL_SCHEMA_VERSION = "gdsdiff-report-v2"
 TOOL_VERSION = __version__
+_SAMPLE_ONLY = ContextVar("gdsdiff_report_sample_only", default=False)
+
+
+@contextmanager
+def _report_samples_only(enabled):
+    token = _SAMPLE_ONLY.set(enabled)
+    try:
+        yield
+    finally:
+        _SAMPLE_ONLY.reset(token)
 
 
 def _area_string(value: int | str) -> str:
@@ -34,18 +50,22 @@ def _area_string(value: int | str) -> str:
     return text
 
 
+def _area_json(value):
+    return value.to_json() if isinstance(value, RationalArea) else _area_string(value)
+
+
 @dataclass(frozen=True)
 class ComponentSummary:
     direction: str
     bbox: tuple[int, int, int, int]
-    area_dbu2: int | str
+    area_dbu2: int | str | RationalArea
     classification: str = "unclassified"
 
     def to_json(self) -> dict[str, Any]:
         return {
             "direction": self.direction,
             "bbox": list(self.bbox),
-            "area_dbu2": _area_string(self.area_dbu2),
+            "area_dbu2": _area_json(self.area_dbu2),
             "classification": self.classification,
         }
 
@@ -55,11 +75,11 @@ class LayerReport:
     layer: LayerSpec
     present_old: bool
     present_new: bool
-    xor_area_dbu2: int | str = 0
-    old_minus_new_area_dbu2: int | str = 0
-    new_minus_old_area_dbu2: int | str = 0
-    expected_area_dbu2: int | str = 0
-    unexpected_area_dbu2: int | str = 0
+    xor_area_dbu2: int | str | RationalArea = 0
+    old_minus_new_area_dbu2: int | str | RationalArea = 0
+    new_minus_old_area_dbu2: int | str | RationalArea = 0
+    expected_area_dbu2: int | str | RationalArea = 0
+    unexpected_area_dbu2: int | str | RationalArea = 0
     polygon_count_old: int = 0
     polygon_count_new: int = 0
     candidate_tile_count: int = 0
@@ -67,6 +87,7 @@ class LayerReport:
     exact_status: str = "not-run"
     components: tuple[ComponentSummary, ...] = field(default_factory=tuple)
     component_limit: int = 100
+    _omitted_components: int = field(default=0, repr=False)
 
     def to_json(self) -> dict[str, Any]:
         shown = self.components[: self.component_limit]
@@ -79,13 +100,13 @@ class LayerReport:
             "polygon_count_new": self.polygon_count_new,
             "candidate_tile_count": self.candidate_tile_count,
             "exact_window_count": self.exact_window_count,
-            "xor_area_dbu2": _area_string(self.xor_area_dbu2),
-            "old_minus_new_area_dbu2": _area_string(self.old_minus_new_area_dbu2),
-            "new_minus_old_area_dbu2": _area_string(self.new_minus_old_area_dbu2),
-            "expected_area_dbu2": _area_string(self.expected_area_dbu2),
-            "unexpected_area_dbu2": _area_string(self.unexpected_area_dbu2),
+            "xor_area_dbu2": _area_json(self.xor_area_dbu2),
+            "old_minus_new_area_dbu2": _area_json(self.old_minus_new_area_dbu2),
+            "new_minus_old_area_dbu2": _area_json(self.new_minus_old_area_dbu2),
+            "expected_area_dbu2": _area_json(self.expected_area_dbu2),
+            "unexpected_area_dbu2": _area_json(self.unexpected_area_dbu2),
             "components": [component.to_json() for component in shown],
-            "truncated_component_count": max(0, len(self.components) - len(shown)),
+            "truncated_component_count": self._omitted_components + max(0, len(self.components) - len(shown)),
             "exact_status": self.exact_status,
         }
 
@@ -127,9 +148,8 @@ class CompareReport:
         failure_policy = FailurePolicy.coerce(self.failure_policy)
         coverage_changed = self.coverage_changed
         if coverage_changed is None:
-            coverage_changed = any(
-                _area_string(layer.xor_area_dbu2) != "0"
-                for layer in self.layers
+            coverage_changed = bool(self.coverage_component_count) if self.semantics.get("coverage_convention") == "exact-rational" else any(
+                _area_string(layer.xor_area_dbu2) != "0" for layer in self.layers
             )
         differences_found = self.differences_found
         if differences_found is None:
@@ -139,7 +159,8 @@ class CompareReport:
                 CompareStatus.UNEXPECTED_DIFFERENCES,
             }
         report = {
-            "schema_version": REPORT_SCHEMA_VERSION,
+            "schema_version": (RATIONAL_SCHEMA_VERSION if self.semantics.get("coverage_convention") == "exact-rational"
+                               else REPORT_SCHEMA_VERSION),
             "tool_version": self.tool_version,
             "command": list(self.command),
             "status": status.value,
@@ -217,11 +238,18 @@ def build_layer_reports(
         polygon_count_old, polygon_count_new = (polygon_counts_by_layer or {}).get(layer, (0, 0))
         policy_layer = policy_by_layer.get(layer)
         components = ()
+        omitted = 0
         expected_area = "0"
         unexpected_area = "0"
         if policy_layer is not None:
             expected_area = format_twice_area(policy_layer.expected_twice_area)
             unexpected_area = format_twice_area(policy_layer.unexpected_twice_area)
+            if _SAMPLE_ONLY.get() and component_limit >= 0:
+                source = nsmallest(component_limit, chain(policy_layer.expected_components, policy_layer.unexpected_components),
+                                   key=_component_sort_key)
+                omitted = len(policy_layer.expected_components) + len(policy_layer.unexpected_components) - len(source)
+            else:
+                source = policy_layer.components
             components = tuple(
                 ComponentSummary(
                     direction=component.direction.value,
@@ -229,7 +257,7 @@ def build_layer_reports(
                     area_dbu2=component.area_dbu2_string,
                     classification=component.classification,
                 )
-                for component in policy_layer.components
+                for component in source
             )
         reports.append(
             LayerReport(
@@ -248,6 +276,7 @@ def build_layer_reports(
                 exact_status=exact_status,
                 components=components,
                 component_limit=component_limit,
+                _omitted_components=omitted,
             )
         )
     return tuple(sorted(reports, key=lambda report: report.layer))
@@ -288,8 +317,11 @@ def validate_report_dict(report: dict[str, Any]) -> None:
     missing = sorted(required - set(report))
     if missing:
         raise ValueError(f"report missing required fields: {', '.join(missing)}")
-    if report["schema_version"] != REPORT_SCHEMA_VERSION:
+    rational = report["schema_version"] == RATIONAL_SCHEMA_VERSION
+    if report["schema_version"] != REPORT_SCHEMA_VERSION and not rational:
         raise ValueError("unsupported report schema_version")
+    if rational and report["semantics"].get("coverage_convention") != "exact-rational":
+        raise ValueError("v2 report requires the exact-rational coverage convention")
     CompareStatus.coerce(report["status"])
     if report["exit_code_category"] not in {0, 1, 2}:
         raise ValueError("exit_code_category must be 0, 1, or 2")
@@ -309,10 +341,10 @@ def validate_report_dict(report: dict[str, Any]) -> None:
     if not isinstance(report["layers"], list):
         raise ValueError("layers must be a list")
     for layer in report["layers"]:
-        _validate_layer_report(layer)
+        _validate_layer_report(layer, rational=rational)
 
 
-def _validate_layer_report(layer: dict[str, Any]) -> None:
+def _validate_layer_report(layer: dict[str, Any], *, rational: bool = False) -> None:
     required = {
         "layer",
         "datatype",
@@ -338,7 +370,7 @@ def _validate_layer_report(layer: dict[str, Any]) -> None:
         "expected_area_dbu2",
         "unexpected_area_dbu2",
     ):
-        _area_string(layer[key])
+        (RationalArea.from_json if rational else _area_string)(layer[key])
 
 
 def _default_evidence_status(status: CompareStatus) -> str:

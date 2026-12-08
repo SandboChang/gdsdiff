@@ -1,25 +1,42 @@
 from __future__ import annotations
 
 import ctypes as C
+import hashlib
 import os
-import subprocess
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from functools import lru_cache
+from operator import index
 from pathlib import Path
+from tempfile import TemporaryFile
 from typing import TYPE_CHECKING
 
 import numpy as np
 
 from .._host_memory import available_host_bytes
-from ..native_cache import content_addressed_library_path, ensure_cached_native_library
+from .._temp_storage import disk_temp_directory
+from ..native import cuda_devices_hidden
+from ..native_cache import content_addressed_library_path, ensure_cached_native_library, run_native_compiler
 from .cuda_ctypes import CudaCtypesUnavailable, _cuda_build_key, _source_path
 
 if TYPE_CHECKING:
     from ..config import AllowedRegion, CompareConfig, LayerSpec
     from ..exact_oracle import DiffFragment
     from ..geometry import PolygonBuffer
+
+
+_blocking_command_waits = ContextVar("blocking_cuda_command_waits", default=False)
+
+
+@contextmanager
+def _cuda_command_wait_policy():
+    token = _blocking_command_waits.set(True)
+    try:
+        yield
+    finally:
+        _blocking_command_waits.reset(token)
 
 
 class _Point(C.Structure):
@@ -46,6 +63,16 @@ class _Row(C.Structure):
 
 class _Counts(C.Structure):
     _fields_ = [("vertices", C.c_uint), ("rows", C.c_uint), ("holes", C.c_uint)]
+
+
+class _EvidenceSpan(C.Structure):
+    _fields_ = [*((name, C.c_uint64) for name in ("start", "vertices", "area_low", "area_high")),
+                ("rows", C.c_uint), ("bounds", _Box)]
+
+
+class _EvidencePreview(C.Structure):
+    _fields_ = [*((name, C.c_uint64) for name in ("start", "low", "high")),
+                ("vertices", C.c_uint), ("ordinal", C.c_uint)]
 
 
 class _SweepTask(C.Structure):
@@ -76,12 +103,15 @@ class _MemoryStats(C.Structure):
     _fields_ = [
         *((name, C.c_uint64) for name in ("limit", "planned_peak", "allocated_total", "peak_live", "live",
                                          "rejected_bytes")),
-        ("rejected_stage", C.c_uint),
+        ("rejected_stage", C.c_uint), ("largest_allocation", C.c_uint64), ("stage_peak", C.c_uint64 * 8),
     ]
 
     def to_dict(self) -> dict[str, int]:
-        return {f"{name}_bytes" if name not in {"rejected_stage", "rejected_bytes"} else name: getattr(self, name)
-                for name, _ in self._fields_}
+        out = {f"{name}_bytes" if name not in {"rejected_stage", "rejected_bytes"} else name: getattr(self, name)
+               for name, _ in self._fields_ if name != "stage_peak"}
+        out["stage_peak_bytes"] = dict(zip(("input", "inventory", "context", "coverage", "policy", "fracture", "download"),
+                                           self.stage_peak[1:]))
+        return out
 
 
 class _RecoveryScope(C.Structure):
@@ -112,6 +142,14 @@ class _ResidentStats(C.Structure):
                                          "replay_largest_workspace", "sparse_declined_groups", "sparse_fractional_groups")),
         ("sparse_witness", _RecoveryScope), ("replay_failure", _RecoveryScope),
         ("device_memory", _MemoryStats), ("host_memory", _MemoryStats),
+        *((name, C.c_uint64) for name in ("streamed_directions", "replay_largest_edge_pool",
+                                         "replay_largest_topology_reservation", "replay_largest_topology_used",
+                                         "dense_parallel_bands")),
+        ("dense_band_wall_s", C.c_double),
+        ("indexed_contact_vertices", C.c_uint64),
+        ("boundary_graph_arcs", C.c_uint64),
+        ("routed_inventory_records", C.c_uint64),
+        ("projected_groups", C.c_uint64), ("projected_declines", C.c_uint64),
     ]
 
     def to_dict(self, *, layer_keys=False, layers=()) -> dict[str, object]:
@@ -143,12 +181,35 @@ class _ResidentResult(C.Structure):
 
 class _LayerInventory(C.Structure):
     _fields_ = [*((name, C.c_uint64) for name in ("old_count", "old_vertices", "new_count", "new_vertices")),
-                ("key", C.c_uint)]
+                ("key", C.c_uint), *((name, C.c_uint64 * 2) for name in ("changed", "area_low", "area_high"))]
 
 
 class _FileResult(C.Structure):
     _fields_ = [("geometry", _ResidentResult), ("layers", C.POINTER(_LayerInventory)), ("old_top", C.c_char_p),
-                ("new_top", C.c_char_p), ("layer_count", C.c_uint), ("ingest_s", C.c_double)]
+                ("new_top", C.c_char_p), ("layer_count", C.c_uint), ("ingest_s", C.c_double),
+                ("spill_fd_plus_one", C.c_int), ("largest_spilled_row", C.c_uint),
+                ("inventory_spill_peak", C.c_uint64), ("spill_peak", C.c_uint64),
+                ("geometry_fd_plus_one", C.c_int * 3), ("geometry_largest", C.c_uint * 3)]
+
+
+class _RationalMetrics(C.Structure):
+    _fields_ = [*((name, C.c_double) for name in ("input_s", "index_s", "contacts_s", "stitch_s", "download_s",
+                                               "inventory_total_s", "coverage_total_s", "raw_device_upload_s")),
+                *((name, C.c_uint64) for name in ("bands", "edges", "deferred_edges", "elementary_arcs", "rings", "vertices",
+                                                 "holes", "uniform_policy_bands", "reused_bands", "referenced_bands",
+                                                 "inventory_reference_rows", "gpu_prepared_bands", "pooled_device_peak_bytes"))]
+
+    def to_dict(self):
+        return {name: getattr(self, name) for name, _ in self._fields_}
+
+
+class _RationalInventorySnapshot(C.Structure):
+    _fields_ = [("data", C.c_void_p), ("size", C.c_uint64)]
+
+
+class _RationalEvidence(C.Structure):
+    _fields_ = [("fd_plus_one", C.c_int), ("bytes", C.c_uint64), ("metrics", _RationalMetrics),
+                ("snapshots", _RationalInventorySnapshot * 2)]
 
 
 class CudaExactDiffError(CudaCtypesUnavailable):
@@ -174,7 +235,8 @@ class _PackedPoints(Sequence):
         return len(self._xy)
 
     def __iter__(self):
-        return (tuple(point) for point in self._xy.tolist())
+        for i in range(0, len(self), 1024):
+            yield from map(tuple, self._xy[i:i + 1024].tolist())
 
     def __getitem__(self, key):
         if isinstance(key, slice):
@@ -184,7 +246,11 @@ class _PackedPoints(Sequence):
     def __lt__(self, other):
         if not isinstance(other, _PackedPoints):
             return NotImplemented
-        return tuple(self) < tuple(other)
+        for i in range(0, min(len(self), len(other)), 1024):
+            a, b = self[i:i + 1024], other[i:i + 1024]
+            if a != b:
+                return a < b
+        return len(self) < len(other)
 
     def __eq__(self, other):
         if not isinstance(other, _PackedPoints):
@@ -193,8 +259,123 @@ class _PackedPoints(Sequence):
 
     def __hash__(self):
         if self._hash is None:
-            self._hash = hash(tuple(self))
+            # CLI packet equality is byte-exact within this type. Hash the
+            # contiguous DBUs directly, not an entire tuple of Python points.
+            self._hash = int.from_bytes(hashlib.blake2b(self._xy, digest_size=8).digest(), "little", signed=True)
         return self._hash
+
+
+class _SpilledPoints(Sequence):
+    """Read vertices by offset so a retained preview never pins a contour."""
+
+    __slots__ = ("fd", "offset", "count", "_hash")
+
+    def __init__(self, fd, offset, count):
+        self.fd = fd
+        self.offset = offset
+        self.count = count
+        self._hash = None
+
+    def __len__(self):
+        return self.count
+
+    def _read(self, first, count):
+        data = os.pread(self.fd, 16 * count, self.offset + 16 * first)
+        if len(data) != 16 * count:
+            raise ValueError("truncated geometry spill vertices")
+        return data
+
+    def __getitem__(self, key):
+        if isinstance(key, slice):
+            first, end, step = key.indices(self.count)
+            if step != 1:
+                return tuple(self[i] for i in range(first, end, step))
+            data = self._read(first, max(0, end - first))
+            return tuple(map(tuple, np.frombuffer(data, dtype=np.int64).reshape(-1, 2).tolist()))
+        at = index(key)
+        if not -self.count <= at < self.count:
+            raise IndexError("vertex out of range")
+        return tuple(np.frombuffer(self._read(at % self.count, 1), dtype=np.int64).tolist())
+
+    def __iter__(self):
+        for first in range(0, self.count, 1024):
+            yield from self[first:first + 1024]
+
+    def __lt__(self, other):
+        if not isinstance(other, _SpilledPoints):
+            return NotImplemented
+        count = min(len(self), len(other))
+        for first in range(0, count, 1024):
+            end = min(first + 1024, count)
+            a, b = self[first:end], other[first:end]
+            if a != b:
+                return a < b
+        return len(self) < len(other)
+
+    def __eq__(self, other):
+        if not isinstance(other, _SpilledPoints):
+            return NotImplemented
+        if self.count != other.count:
+            return False
+        if self.fd == other.fd and self.offset == other.offset:
+            return True
+        return all(self._read(first, min(1024, self.count - first)) ==
+                   other._read(first, min(1024, self.count - first)) for first in range(0, self.count, 1024))
+
+    def __hash__(self):
+        if self._hash is None:
+            digest = hashlib.blake2b(digest_size=8)
+            for first in range(0, self.count, 1024):
+                digest.update(self._read(first, min(1024, self.count - first)))
+            self._hash = int.from_bytes(digest.digest(), "little", signed=True)
+        return self._hash
+
+
+@dataclass(frozen=True)
+class _GeometrySpill:
+    fd: int
+    largest: int
+    native_index: bool = False
+
+    def index(self, packet, layers, *, classified, preview_count=0):
+        if not self.native_index:
+            return None
+        kinds = 4 if classified else 2
+        items = (_EvidenceSpan * (layers * kinds))()
+        preview = (_EvidencePreview * (preview_count + 2))()
+        lib = _library()
+        status = lib.gds_cuda_exact_index_spill(self.fd, packet.counts.rows, packet.counts.vertices,
+                                                 self.largest, layers, classified, items, preview, preview_count)
+        if status == 2:
+            return None
+        if status:
+            error = lib.gds_cuda_exact_last_error()
+            raise ValueError(error.decode("utf-8") if error else "unable to index CUDA geometry spill")
+        first_kind = 2 if classified else 0
+        spans = {(i // kinds, i % kinds + first_kind): row for i, row in enumerate(items) if row.rows}
+        return spans, preview[:preview_count], preview[preview_count:]
+
+    def rows(self, count, vertices, *, first=0, entire=True):
+        at, cached_at = first, -1
+        cache = b""
+        end = os.fstat(self.fd).st_size
+        size = C.sizeof(_Row)
+        for _ in range(count):
+            if not cached_at <= at <= cached_at + len(cache) - size:
+                cache = os.pread(self.fd, 256 << 10, at)
+                cached_at = at
+            if len(cache) < at - cached_at + size:
+                raise ValueError("truncated geometry spill header")
+            row = _Row.from_buffer_copy(cache, at - cached_at)
+            at += size
+            n = row.vertex_count
+            if not 0 < n <= min(vertices, self.largest) or at + 16 * n > end or row.vertex_offset:
+                raise ValueError("invalid geometry spill row")
+            yield row, _SpilledPoints(self.fd, at, n)
+            at += 16 * n
+            vertices -= n
+        if vertices or (entire and at != end):
+            raise ValueError("geometry spill does not match its complete counts")
 
 
 @dataclass(frozen=True)
@@ -202,6 +383,10 @@ class ResidentEvidence:
     layers: tuple[LayerSpec, ...]
     result: _ResidentResult
     summary_stats: dict[str, object] | None = None
+    spill_fd: int | None = None
+    spill_summary: tuple = ()
+    largest_spilled_row: int = 0
+    geometry_spills: tuple = (None, None, None)
 
     @property
     def changed_count(self) -> int:
@@ -211,8 +396,26 @@ class ResidentEvidence:
     def stats(self) -> dict[str, object]:
         return self.summary_stats if self.summary_stats is not None else self.result.stats.to_dict(layers=self.layers)
 
+    def spill_for(self, packet: _SweepResult) -> _GeometrySpill | None:
+        if packet.rows or not packet.counts.rows:
+            return None
+        if C.addressof(packet) == C.addressof(self.result.inventory):
+            if self.spill_fd is not None:
+                return _GeometrySpill(self.spill_fd, self.largest_spilled_row)
+        else:
+            for name, spill in zip(("coverage", "policy", "gds"), self.geometry_spills):
+                if C.addressof(packet) == C.addressof(getattr(self.result, name)) and spill:
+                    return spill
+        raise ValueError("missing complete CUDA geometry packet")
+
     def geometry(self, packet: _SweepResult, *, packed: bool = False) -> Iterator[tuple[LayerSpec, int, DiffFragment]]:
         from ..exact_oracle import DiffFragment
+
+        if spill := self.spill_for(packet):
+            for row, points in spill.rows(packet.counts.rows, packet.counts.vertices):
+                yield self.layers[row.task], row.kind, DiffFragment(points if packed else points[:],
+                                                                  row.box.tuple(), row.twice_area)
+            return
 
         count = packet.counts.vertices
         vertices = (
@@ -226,18 +429,39 @@ class ResidentEvidence:
             polygon = _PackedPoints(xy) if packed else tuple(map(tuple, xy.tolist()))
             yield self.layers[row.task], row.kind, DiffFragment(polygon, row.box.tuple(), row.twice_area)
 
-    def write_inventory(self, markdown: Path, sidecar: Path, preview: int) -> None:
+    def write_inventory(self, markdown: Path, sidecar: Path, preview: int, *, concurrency: int = 8,
+                        direct_ids: bool = False, rational_snapshots=None) -> None:
         if not self.changed_count:
             return
         lib = _library()
         layers = np.asarray([(layer.layer, layer.datatype) for layer in self.layers], dtype=np.uint32)
-        status = lib.gds_cuda_exact_write_inventory(
-            C.byref(self.result.inventory), layers.ctypes.data_as(C.POINTER(C.c_uint)), preview,
+        if self.spill_fd is None:
+            writer = lib.gds_cuda_exact_write_inventory
+        else:
+            writer = lib.gds_cuda_rational_write_inventory if direct_ids else lib.gds_cuda_exact_write_spill
+        status = writer(
+            C.byref(self.result.inventory) if self.spill_fd is None else self.spill_fd,
+            layers.ctypes.data_as(C.POINTER(C.c_uint)), preview,
             os.fsencode(markdown), os.fsencode(sidecar),
+            *((concurrency,) if self.spill_fd is not None else ()),
+            *((rational_snapshots,) if direct_ids and self.spill_fd is not None else ()),
         )
         if status:
             error = lib.gds_cuda_exact_last_error()
             raise CudaExactDiffError(error.decode("utf-8") if error else "unable to write packed CUDA inventory", self.stats)
+
+    def write_coverage(self, sidecar: Path, *, concurrency: int) -> None:
+        packet = self.result.policy
+        spill = self.spill_for(packet)
+        if spill is None:
+            raise ValueError("missing classified coverage spill")
+        lib = _library()
+        layers = np.asarray([(layer.layer, layer.datatype) for layer in self.layers], dtype=np.uint32)
+        if lib.gds_cuda_exact_write_coverage_spill(
+            spill.fd, layers.ctypes.data_as(C.POINTER(C.c_uint)), os.fsencode(sidecar), concurrency, packet.counts.rows,
+        ):
+            error = lib.gds_cuda_exact_last_error()
+            raise CudaExactDiffError(error.decode("utf-8") if error else "unable to write packed CUDA coverage", self.stats)
 
 
 def _allowances(allowed_regions, indices):
@@ -255,12 +479,22 @@ def _allowances(allowed_regions, indices):
     return (_Allowance * len(masks))(*masks)
 
 
+_DEFAULT_WORKSPACE_BYTES = 2 << 30
+
+
 def _host_work_limit(requested: int | None) -> int:
     free = available_host_bytes()
     if not free:
         raise CudaExactDiffError("No bounded host allocation limit is available", {})
     usable = free - free // 8
-    return min(requested, usable) if requested else usable
+    return min(requested or _DEFAULT_WORKSPACE_BYTES, usable)
+
+
+@dataclass(frozen=True)
+class RationalRenderPaths:
+    sidecar: Path
+    markdown: Path
+    summary: Path
 
 
 @dataclass(frozen=True)
@@ -271,10 +505,29 @@ class FileEvidence:
     counts: dict[LayerSpec, tuple[int, int]]
     vertex_counts: tuple[int, int]
     ingest_s: float
+    rational_fd: int | None = None
+    rational_bytes: int = 0
+    rational_snapshots: C.Array | None = None
+
+    def render_rational(self, summary: Path, sidecar: Path | None, markdown: Path | None, budget: int) -> int:
+        library = _library()
+        layers = (C.c_uint * (2 * len(self.evidence.layers)))(
+            *(part for layer in self.evidence.layers for part in (layer.layer, layer.datatype))
+        )
+        peak = C.c_uint64()
+        if library.gds_cuda_rational_render(
+            self.rational_fd if self.rational_fd is not None else -1, self.rational_bytes, layers, len(self.evidence.layers),
+            os.fsencode(sidecar) if sidecar is not None else None, os.fsencode(markdown) if markdown is not None else None,
+            os.fsencode(summary), budget, C.byref(peak),
+        ):
+            message = library.gds_cuda_exact_last_error()
+            raise CudaExactDiffError(message.decode("utf-8") if message else "could not render rational evidence",
+                                    self.evidence.stats)
+        return int(peak.value)
 
 
 @contextmanager
-def run_cuda_file_diff(config: CompareConfig, *, diff_gds: bool = False) -> Iterator[FileEvidence]:
+def run_cuda_file_diff(config: CompareConfig, *, diff_gds: bool = False, rational: bool = False) -> Iterator[FileEvidence]:
     from ..config import LayerSpec
 
     key = lambda layer: (layer.layer << 16) | layer.datatype
@@ -283,32 +536,53 @@ def run_cuda_file_diff(config: CompareConfig, *, diff_gds: bool = False) -> Iter
                if max(layer.layer, layer.datatype) <= 65535}
     native_masks = _allowances(config.allowed_regions, regions)
     keys = (C.c_uint * len(selected))(*selected)
-    budget = config.memory_budget_bytes or 0
+    budget = config.memory_budget_bytes or _DEFAULT_WORKSPACE_BYTES
     host_limit = _host_work_limit(budget)
     result = _FileResult()
+    rational_packet = _RationalEvidence()
     library = _library()
     try:
-        status = library.gds_cuda_exact_files(
+        arguments = (
             os.fsencode(config.old_path), os.fsencode(config.new_path),
             (config.old_top or config.top or "").encode(), (config.new_top or config.top or "").encode(),
             keys, len(keys), native_masks, len(native_masks), budget, host_limit,
-            int(config.allow_empty_selected_layer), int(config.require_top_name_match), int(diff_gds), C.byref(result),
+            int(config.allow_empty_selected_layer), int(config.require_top_name_match),
         )
+        standalone = int(_blocking_command_waits.get())
+        if rational:
+            status = library.gds_cuda_rational_files(*arguments, standalone, C.byref(result), C.byref(rational_packet))
+        else:
+            status = library.gds_cuda_exact_files(*arguments, int(diff_gds), standalone, C.byref(result))
+        stats = result.geometry.stats.to_dict(layer_keys=True) | {
+            "inventory_spill_peak_bytes": result.inventory_spill_peak, "evidence_spill_peak_bytes": result.spill_peak,
+        }
+        if rational:
+            stats["rational"] = rational_packet.metrics.to_dict()
         if status:
             message = library.gds_cuda_exact_last_error()
             error = CudaInputNeedsGdstk if status == 2 else CudaExactDiffError
             raise error(message.decode("utf-8") if message else "bounded CUDA comparison failed",
-                        result.geometry.stats.to_dict(layer_keys=True))
+                        stats)
         rows = tuple(result.layers[i] for i in range(result.layer_count))
         layers = tuple(LayerSpec(row.key >> 16, row.key & 0xffff) for row in rows)
         yield FileEvidence(
-            ResidentEvidence(layers, result.geometry, result.geometry.stats.to_dict(layer_keys=True)),
+            ResidentEvidence(layers, result.geometry, stats,
+                             result.spill_fd_plus_one - 1 if result.spill_fd_plus_one else None,
+                             tuple((layer.layer, layer.datatype, *row.changed,
+                                    *((hi << 64) | lo for hi, lo in zip(row.area_high, row.area_low)))
+                                   for row, layer in zip(rows, layers) if any(row.changed)), result.largest_spilled_row,
+                             tuple(_GeometrySpill(fd - 1, n, native_index=True) if fd else None
+                                   for fd, n in zip(result.geometry_fd_plus_one, result.geometry_largest))),
             result.old_top.decode(), result.new_top.decode(),
             {layer: (row.old_count, row.new_count) for layer, row in zip(layers, rows, strict=True)},
             (sum(row.old_vertices for row in rows), sum(row.new_vertices for row in rows)), result.ingest_s,
+            rational_packet.fd_plus_one - 1 if rational_packet.fd_plus_one else None, rational_packet.bytes,
+            rational_packet.snapshots if rational else None,
         )
     finally:
         library.gds_cuda_exact_release_files(C.byref(result))
+        if rational:
+            library.gds_cuda_rational_release(C.byref(rational_packet))
 
 
 @contextmanager
@@ -317,6 +591,8 @@ def run_cuda_resident_diff(
     *, memory_budget_bytes: int | None = None, diff_gds: bool = False, total_budget: bool = False,
     host_limit: int | None = None,
 ) -> Iterator[ResidentEvidence]:
+    if memory_budget_bytes is None:
+        memory_budget_bytes, total_budget = _DEFAULT_WORKSPACE_BYTES, True
     requested = memory_budget_bytes if total_budget else None
     host_limit = min(host_limit, _host_work_limit(requested)) if host_limit is not None else _host_work_limit(requested)
     if host_limit <= 0:
@@ -356,12 +632,13 @@ def run_cuda_resident_diff(
 
 
 _PACKETS = ("coverage", "policy", "inventory", "gds")
+_COMPAT_SPILL_LIMIT = 16 << 30
 
 
 class _JoinedEvidence:
     """Own completed layer packets, not the normalized inputs."""
 
-    def __init__(self, limit, admit):
+    def __init__(self, limit, admit, *, stack, normalized_disk_bytes):
         self.limit = limit
         self.admit = admit
         self.layers = []
@@ -369,6 +646,52 @@ class _JoinedEvidence:
         self.stats = _ResidentStats().to_dict()
         self.size = 0
         self.peak = 0
+        self._stack = stack
+        self._disk_left = _COMPAT_SPILL_LIMIT - normalized_disk_bytes
+        self._spill_bytes = 0
+        self._files = {}
+        self._largest = dict.fromkeys(_PACKETS, 0)
+        self._inventory = {}
+        self._spooled = _ResidentResult()
+
+    def _write(self, name, layer, holes, rows, points, size, vertices):
+        if not size:
+            return
+        counts = getattr(self._spooled, name).counts
+        if max(counts.rows + size, counts.vertices + vertices, counts.holes + holes) >= 1 << 31:
+            raise CudaExactDiffError("compatible CUDA evidence exceeds packed output index range", self.stats)
+        needed = C.sizeof(_Row) * size + C.sizeof(_Point) * vertices
+        if needed > self._disk_left:
+            raise CudaExactDiffError("compatible CUDA evidence exceeds its private disk allowance", self.stats)
+        self._disk_left -= needed
+        self._spill_bytes += needed
+        stream = self._files[name]
+        xy = np.ctypeslib.as_array(C.cast(points, C.POINTER(C.c_int64)), shape=(2 * vertices,))
+        raw = memoryview(xy).cast("B")
+        for i in range(size):
+            row = _Row.from_buffer_copy(rows[i])
+            first = row.vertex_offset * 16
+            row.task += layer
+            row.vertex_offset = 0
+            stream.write(bytes(row))
+            stream.write(raw[first:first + 16 * row.vertex_count])
+            self._largest[name] = max(self._largest[name], row.vertex_count)
+            if name == "inventory":
+                v = self._inventory.setdefault(row.task, [0, 0, 0, 0])
+                v[row.kind] += 1
+                v[row.kind + 2] += row.twice_area
+        counts.rows += size
+        counts.vertices += vertices
+        counts.holes += holes
+
+    def _start_spill(self):
+        base = disk_temp_directory()
+        self._files = {name: self._stack.enter_context(TemporaryFile(dir=base)) for name in _PACKETS}
+        for name, pieces in self.packets.items():
+            for layer, holes, rows, points in pieces:
+                self._write(name, layer, holes, rows, points, len(rows), len(points))
+            pieces.clear()
+        self.size = 0
 
     def append(self, evidence: ResidentEvidence, reservation: int):
         layer = len(self.layers)
@@ -377,14 +700,21 @@ class _JoinedEvidence:
         for name in self.stats:
             if name == "device_memory":
                 for key, value in stats[name].items():
-                    if key == "allocated_total_bytes":
+                    if key == "stage_peak_bytes":
+                        for stage, peak in value.items():
+                            self.stats[name][key][stage] = max(self.stats[name][key][stage], peak)
+                    elif key == "allocated_total_bytes":
                         self.stats[name][key] += value
-                    elif key != "limit_bytes":
-                        self.stats[name][key] = max(self.stats[name][key], value)
                     else:
                         self.stats[name][key] = max(self.stats[name][key], value)
             elif name == "host_memory":
                 self.peak = max(self.peak, self.size + stats[name]["peak_live_bytes"])
+                largest = "largest_allocation_bytes"
+                self.stats[name][largest] = max(self.stats[name][largest], stats[name][largest])
+                for stage, peak in stats[name]["stage_peak_bytes"].items():
+                    if peak:
+                        peaks = self.stats[name]["stage_peak_bytes"]
+                        peaks[stage] = max(peaks[stage], self.size + peak)
                 self.stats[name]["allocated_total_bytes"] += stats[name]["allocated_total_bytes"]
             elif name.startswith("replay_largest_"):
                 self.stats[name] = max(self.stats[name], stats[name])
@@ -398,6 +728,11 @@ class _JoinedEvidence:
             row_bytes, point_bytes = counts.rows * C.sizeof(_Row), counts.vertices * C.sizeof(_Point)
             if not row_bytes:
                 continue
+            if not self._files and self.size + row_bytes + point_bytes > min(8 << 20, self.limit // 8):
+                self._start_spill()
+            if self._files:
+                self._write(name, layer, counts.holes, packet.rows, packet.points, counts.rows, counts.vertices)
+                continue
             self.admit(reservation + self.size + stats["host_memory"]["live_bytes"] + row_bytes + point_bytes,
                        "GDSTK compatibility evidence")
             rows = (_Row * counts.rows)()
@@ -408,6 +743,24 @@ class _JoinedEvidence:
             self.size += row_bytes + point_bytes
 
     def finish(self, planned: int):
+        if self._files:
+            spills = {}
+            for name, stream in self._files.items():
+                stream.flush()
+                if self._largest[name]:
+                    spills[name] = _GeometrySpill(stream.fileno(), self._largest[name])
+            self.stats["host_memory"].update(limit_bytes=self.limit, planned_peak_bytes=max(planned, self.peak),
+                                             peak_live_bytes=self.peak, live_bytes=0)
+            self.stats["evidence_spill_peak_bytes"] = self._spill_bytes
+            inv = spills.get("inventory")
+            inventory = tuple((self.layers[i].layer, self.layers[i].datatype, *row)
+                              for i, row in sorted(self._inventory.items()))
+            self.stats["inventory_spill_peak_bytes"] = self._spooled.inventory.counts.rows * C.sizeof(_Row) + (
+                self._spooled.inventory.counts.vertices * C.sizeof(_Point)
+            )
+            return ResidentEvidence(tuple(self.layers), self._spooled, self.stats, inv.fd if inv else None,
+                                    inventory, inv.largest if inv else 0,
+                                    tuple(spills.get(name) for name in ("coverage", "policy", "gds")))
         self.admit(2 * self.size, "joined CUDA evidence")
         result = _ResidentResult()
         for name, pieces in self.packets.items():
@@ -450,6 +803,8 @@ class SweepEvidence:
 
 
 def cuda_exact_available() -> bool:
+    if cuda_devices_hidden():
+        return False
     try:
         return bool(_library().gds_cuda_exact_available())
     except (CudaCtypesUnavailable, OSError):
@@ -503,12 +858,20 @@ def run_cuda_sweep_tasks(
 def _build_contract() -> tuple[tuple[str, ...], tuple[Path, ...]]:
     command = _cuda_build_key()
     flags = (*[part for part in command if not part.startswith("NVCC_")],
-             "--fmad=false", "--extended-lambda", "-Xcompiler=-pthread")
+             "--fmad=false", "--extended-lambda", "--default-stream=per-thread", "-Xcompiler=-pthread")
     source_dir = _source_path().parent
     sources = tuple(source_dir / name for name in (
-        "cuda_exact.cu", "cuda_exact_geometry.cuh", "cuda_exact_records.cuh", "cuda_exact_context.cuh",
-        "cuda_orthogonal.cuh", "cuda_clipper.cuh", "cuda_clipper_workspace.cuh", "cuda_exact_artifacts.hpp",
-        "cuda_exact_fracture.cuh", "cuda_exact_hierarchy.hpp", "cuda_exact_replay.hpp",
+        "cuda_exact.cu", "cuda_exact_workspace.hpp", "cuda_exact_geometry.cuh", "cuda_exact_records.cuh", "cuda_exact_context.cuh",
+        "cuda_rational_layer.cu", "cuda_rational_layer.hpp", "cuda_rational_arrangement.hpp", "rational_boundary.hpp",
+        "cuda_rational_render.cu", "rational_area.hpp", "evidence_sha256.hpp", "cuda_edge_primitives.cuh",
+        "cuda_orthogonal.cuh", "cuda_exact_edge_index.cuh", "cuda_exact_boundary_graph.cuh",
+        "cuda_exact_topology.cuh",
+        "cuda_clipper.cuh", "cuda_clipper_workspace.cuh", "cuda_contour_index.cuh", "cuda_difference_event.cuh",
+        "cuda_exact_artifacts.hpp", "private_spill_file.hpp",
+        "cuda_exact_fracture.cuh", "cuda_exact_hierarchy.hpp", "cuda_exact_replay.hpp", "cuda_exact_spool.hpp",
+        "cuda_exact_band_input.hpp", "cuda_exact_stream_replay.hpp", "cuda_exact_contour_batches.hpp",
+        "geometry_cycle.hpp", "render_inventory_spill.hpp", "rational_inventory_snapshot.hpp",
+        "cuda_exact_projected_groups.hpp", "cuda_projected_event_order.cuh",
     )) + (source_dir.parent / "gds_hierarchical_input.hpp",)
     return flags, sources
 
@@ -520,17 +883,18 @@ def prepared_cuda_exact_library_path() -> Path:
 
 @lru_cache(maxsize=1)
 def _library() -> C.CDLL:
+    if cuda_devices_hidden():
+        raise CudaCtypesUnavailable("no CUDA devices are visible")
     flags, sources = _build_contract()
 
     def build(path: Path) -> None:
         # The unchecked CUDA tools can accept custom NVCC options. This
         # comparison depends on the pinned sweep's rounding and no FMA.
         env = {key: value for key, value in os.environ.items() if key not in {"NVCC_PREPEND_FLAGS", "NVCC_APPEND_FLAGS"}}
-        completed = subprocess.run(
-            [*flags, str(sources[0]), "-o", str(path)], check=False, text=True, capture_output=True, env=env,
-        )
+        completed = run_native_compiler([*flags, *(str(src) for src in sources if src.suffix == ".cu"), "-o", str(path)], env=env)
         if completed.returncode:
-            raise CudaCtypesUnavailable((completed.stderr or completed.stdout).strip() or "nvcc failed")
+            raise CudaCtypesUnavailable(f"bounded CUDA backend preparation failed ({completed.returncode}): "
+                                        f"{completed.stderr.strip()}")
 
     path = ensure_cached_native_library(
         "_gds_compare_cuda_exact.so",
@@ -557,9 +921,18 @@ def _library() -> C.CDLL:
     library.gds_cuda_exact_diff.restype = C.c_int
     library.gds_cuda_exact_files.argtypes = [
         C.c_char_p, C.c_char_p, C.c_char_p, C.c_char_p, C.POINTER(C.c_uint), C.c_uint,
-        C.POINTER(_Allowance), C.c_uint, C.c_uint64, C.c_uint64, C.c_uint, C.c_uint, C.c_uint, C.POINTER(_FileResult),
+        C.POINTER(_Allowance), C.c_uint, C.c_uint64, C.c_uint64, C.c_uint, C.c_uint, C.c_uint, C.c_uint,
+        C.POINTER(_FileResult),
     ]
     library.gds_cuda_exact_files.restype = C.c_int
+    library.gds_cuda_rational_files.argtypes = [*library.gds_cuda_exact_files.argtypes[:-3], C.c_uint,
+                                              C.POINTER(_FileResult), C.POINTER(_RationalEvidence)]
+    library.gds_cuda_rational_files.restype = C.c_int
+    library.gds_cuda_rational_release.argtypes = [C.POINTER(_RationalEvidence)]
+    library.gds_cuda_rational_release.restype = None
+    library.gds_cuda_rational_render.argtypes = [C.c_int, C.c_uint64, C.POINTER(C.c_uint), C.c_uint,
+                                                C.c_char_p, C.c_char_p, C.c_char_p, C.c_uint64, C.POINTER(C.c_uint64)]
+    library.gds_cuda_rational_render.restype = C.c_int
     library.gds_cuda_exact_release_files.argtypes = [C.POINTER(_FileResult)]
     library.gds_cuda_exact_release_files.restype = None
     library.gds_cuda_exact_release_result.argtypes = [C.POINTER(_ResidentResult)]
@@ -568,4 +941,19 @@ def _library() -> C.CDLL:
         C.POINTER(_SweepResult), C.POINTER(C.c_uint), C.c_uint, C.c_char_p, C.c_char_p,
     ]
     library.gds_cuda_exact_write_inventory.restype = C.c_int
+    library.gds_cuda_exact_write_spill.argtypes = [
+        C.c_int, *library.gds_cuda_exact_write_inventory.argtypes[1:], C.c_uint,
+    ]
+    library.gds_cuda_exact_write_spill.restype = C.c_int
+    library.gds_cuda_rational_write_inventory.argtypes = [*library.gds_cuda_exact_write_spill.argtypes,
+                                                          C.POINTER(_RationalInventorySnapshot)]
+    library.gds_cuda_rational_write_inventory.restype = C.c_int
+    library.gds_cuda_exact_write_coverage_spill.argtypes = [
+        C.c_int, C.POINTER(C.c_uint), C.c_char_p, C.c_uint, C.c_uint,
+    ]
+    library.gds_cuda_exact_write_coverage_spill.restype = C.c_int
+    library.gds_cuda_exact_index_spill.argtypes = [
+        C.c_int, *(C.c_uint,) * 5, C.POINTER(_EvidenceSpan), C.POINTER(_EvidencePreview), C.c_uint,
+    ]
+    library.gds_cuda_exact_index_spill.restype = C.c_int
     return library

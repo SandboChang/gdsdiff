@@ -95,6 +95,20 @@ def bbox_tile_range(bbox: tuple[int, int, int, int], tile_size: int) -> tuple[in
     )
 
 
+def _tile_assignments_fit(buffers, config: TileConfig, limit: int) -> bool:
+    if sum(buffer.polygon_count for buffer in buffers) * config.max_tiles_per_polygon <= limit:
+        return True
+    for buffer in buffers:
+        for box in buffer.bboxes:
+            tx0, ty0, tx1, ty1 = bbox_tile_range(tuple(map(int, box)), config.tile_size)
+            count = (tx1 - tx0 + 1) * (ty1 - ty0 + 1)
+            # Oversized geometry uses one record, not a tile array.
+            limit -= count if count <= config.max_tiles_per_polygon else 1
+            if limit < 0:
+                return False
+    return True
+
+
 def run_cpu_tile_prefilter(
     old_buffer: PolygonBuffer,
     old_canonical_ids,

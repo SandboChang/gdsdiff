@@ -5,7 +5,6 @@ from array import array
 from collections import Counter, defaultdict, deque
 from contextlib import ExitStack, closing
 from dataclasses import dataclass
-from itertools import islice
 import os
 from pathlib import Path
 import sqlite3
@@ -17,7 +16,9 @@ import gdstk
 import numpy as np
 
 from ._cpu_reference import _CpuReference
+from ._recovery_worker import RecoveryResourceError
 from ._streamed_gds import IDENTITY, IndexBudget, Source, StreamDeclined, _state
+from ._temp_storage import TempStorageError, disk_temp_directory
 from .config import CompareConfig, LayerSpec
 from .exact_diff_markdown import (
     PolygonInventoryDelta, PolygonInventoryRecord, _canonical_inventory_points, _inventory_sort_key,
@@ -54,6 +55,7 @@ class _Plan:
     indices: tuple[array | None, array | None]
     branches: tuple
     residual: tuple[int, int]
+    visits: int
 
 
 def _same_cell_bytes(a, b, p, q):
@@ -145,6 +147,7 @@ def _build_plan(sources, tops, budget):
         indices = _residual_indices(a, b, p, q, budget) if p is not None and q is not None else (None, None)
         counts = [0 if cell is None else len(cell.records if kept is None else kept)
                   for cell, kept in zip((p, q), indices)]
+        visits = sum(counts)
         children = []
         for rep, pair in _pair_refs(p.refs if p is not None else (), q.refs if q is not None else ()):
             child = plan(pair)
@@ -153,9 +156,11 @@ def _build_plan(sources, tops, budget):
             budget.add(64)
             children.append((rep, child))
             copies = rep.columns * rep.rows
+            columns, rows, _ = rep.shape
+            visits += columns * rows * child.visits
             for i in range(2):
                 counts[i] += copies * child.residual[i]
-        result = memo[names] = _Plan(names, indices, tuple(children), tuple(counts))
+        result = memo[names] = _Plan(names, indices, tuple(children), tuple(counts), visits)
         return result
 
     result = plan(tops)
@@ -178,6 +183,8 @@ def _residual_records(sources, plan, place=IDENTITY, repeats=1):
 def _inventory(sources, plan):
     if not any(plan.residual):
         return PolygonInventoryDelta((), ()), 0
+    if plan.visits > _MAX_RESIDUAL_VISITS:
+        raise StreamDeclined("residual record proof exceeds the streaming work allowance")
     counts = [0, 0]
     visits = 0
 
@@ -197,7 +204,7 @@ def _inventory(sources, plan):
 
     removed, added = [], []
     vertices = 0
-    with TemporaryDirectory(prefix="gdsdiff-record-proof-") as directory:
+    with TemporaryDirectory(prefix="gdsdiff-record-proof-", dir=disk_temp_directory()) as directory:
         with closing(sqlite3.connect(Path(directory) / "records.db")) as database:
             # A disk-backed exact multiset, not a hash-only match or a Python
             # dictionary proportional to the flat layout. Bound its page cache.
@@ -207,11 +214,11 @@ def _inventory(sources, plan):
             database.execute(f"PRAGMA max_page_count = {_MAX_PROOF_DISK_BYTES // page_size}")
             database.execute("""CREATE TABLE records(tag INTEGER NOT NULL, key BLOB NOT NULL,
                              before INTEGER NOT NULL, after INTEGER NOT NULL, PRIMARY KEY(tag, key)) WITHOUT ROWID""")
-            rows = proof_rows()
-            while batch := list(islice(rows, 1024)):
-                database.executemany("""INSERT INTO records VALUES (?, ?, ?, ?) ON CONFLICT(tag, key) DO UPDATE
-                                     SET before = before + excluded.before, after = after + excluded.after""", batch)
-            if tuple(counts) != plan.residual:
+            # SQLite consumes the iterator one row at a time. A fixed
+            # polygon-count batch can contain millions of vertices.
+            database.executemany("""INSERT INTO records VALUES (?, ?, ?, ?) ON CONFLICT(tag, key) DO UPDATE
+                                 SET before = before + excluded.before, after = after + excluded.after""", proof_rows())
+            if tuple(counts) != plan.residual or visits != plan.visits:
                 raise ValueError("streamed inventory proof did not visit every residual occurrence")
             for tag, key, copies in database.execute("SELECT tag, key, after - before FROM records WHERE before != after"):
                 if len(removed) + len(added) + abs(copies) > _MAX_DELTA_RECORDS:
@@ -376,10 +383,24 @@ def _run_cpu_hierarchy(config: CompareConfig, stack: ExitStack) -> _CpuReference
     counts = {_spec(tag): tuple(side[tag].records if tag in side else 0 for side in extents) for tag in tags}
     extract_s = perf_counter() - started
     compare = perf_counter()
-    plan, paired_cells = _build_plan(sources, tops, budget)
-    inventory, visits = _inventory(sources, plan)
-    context_budget = _ContextBudget()
-    diffs, partitions, reflected = _sparse_context_differences(_contexts(sources, tops, tags, inventory, context_budget), "require")
+    try:
+        plan, paired_cells = _build_plan(sources, tops, budget)
+        inventory, visits = _inventory(sources, plan)
+        context_budget = _ContextBudget()
+        diffs, partitions, reflected = _sparse_context_differences(
+            _contexts(sources, tops, tags, inventory, context_budget), "require")
+    except (StreamDeclined, _SparseCoverageDeclined) as exc:
+        # GDSTK needs both packed inputs for its layer fallback. The stream
+        # already counted them symbolically; don't load either just to refuse.
+        allowance = min(1 << 30, config.memory_budget_bytes or (1 << 30))
+        for tag in tags:
+            needed = sum(16 * e.vertices + 56 * e.records for side in extents if (e := side.get(tag)) is not None)
+            if needed > allowance:
+                raise RecoveryResourceError(
+                    f"CPU hierarchy proof declined ({exc}); packed layer {tag >> 16}:{tag & 65535} needs "
+                    f"at least {needed:,} bytes, exceeding its {allowance:,}-byte allowance; no layer was flattened"
+                ) from None
+        raise
     for src in sources:
         src.file.unchanged()
 
@@ -403,5 +424,5 @@ def _try_cpu_hierarchy(config: CompareConfig):
     with ExitStack() as stack:
         try:
             return _run_cpu_hierarchy(config, stack), None
-        except (StreamDeclined, _SparseCoverageDeclined, sqlite3.Error, StructError) as exc:
+        except (StreamDeclined, _SparseCoverageDeclined, sqlite3.Error, StructError, TempStorageError) as exc:
             return None, str(exc) or type(exc).__name__

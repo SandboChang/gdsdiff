@@ -80,9 +80,51 @@ def extract_gds_polygons(
     return ExtractionResult(path=path, top_name=top_name, buffer=buffer, stats=stats)
 
 
+def _offsets(repetition):
+    if repetition is None or not repetition.size:
+        yield 0.0, 0.0
+    elif repetition.columns is not None:
+        if repetition.spacing is None:
+            a, b = repetition.v1, repetition.v2
+        else:
+            a, b = (repetition.spacing[0], 0.0), (0.0, repetition.spacing[1])
+        for col in range(repetition.columns):
+            for row in range(repetition.rows):
+                yield col * a[0] + row * b[0], col * a[1] + row * b[1]
+    else:
+        yield from repetition.get_offsets()
+
+
+def _cell_polygons(cell, layer):
+    for polygon in cell.polygons:
+        if (polygon.layer, polygon.datatype) == (layer.layer, layer.datatype):
+            yield polygon
+    for path in cell.paths:
+        if not any(layer.layer == a and layer.datatype == b for a, b in zip(path.layers, path.datatypes)):
+            continue
+        for polygon in path.to_polygons():
+            if (polygon.layer, polygon.datatype) == (layer.layer, layer.datatype):
+                yield polygon
+
+
+def _placed_polygons(cell, layer):
+    import gdstk
+
+    # GDSTK orders complete child polygons before applying a reference's
+    # repetitions. Deferred transforms keep that order without a child array.
+    for polygon in _cell_polygons(cell, layer):
+        yield polygon, ()
+    for ref in cell.references:
+        if not isinstance(ref.cell, gdstk.Cell):
+            continue
+        for polygon, transforms in _placed_polygons(ref.cell, layer):
+            for x, y in _offsets(ref.repetition):
+                yield polygon, (*transforms, (ref.magnification, ref.x_reflection, ref.rotation,
+                                             (ref.origin[0] + x, ref.origin[1] + y)))
+
+
 def _pack_gdstk_polygons(raw_polygons, selected_layers, grid, unit) -> tuple[PolygonBuffer, ExtractionStats]:
     """Consume GDSTK's copies while packing, without retaining Python vertices."""
-    raw_count = len(raw_polygons)
     layer_table = LayerTable(tuple(sorted(selected_layers)))
     layer_index = layer_table.index_by_layer
     tags = {(spec.layer, spec.datatype): index for spec, index in layer_index.items()}
@@ -90,13 +132,26 @@ def _pack_gdstk_polygons(raw_polygons, selected_layers, grid, unit) -> tuple[Pol
     vertices, offsets, bboxes = array("q"), array("Q", [0]), array("q")
     layer_ids, flags, source_ids = array("I"), array("I"), array("Q")
     max_error = Decimal(0)
-    raw_polygons.reverse()
-    while raw_polygons:
+    if isinstance(raw_polygons, list):
+        raw_polygons.reverse()
+        def consume():
+            while raw_polygons:
+                yield raw_polygons.pop()
+        polygons = consume()
+    else:
+        polygons = iter(raw_polygons)
+    raw_count = 0
+    exhausted = False
+    while not exhausted:
         batch, lengths, ids, sources = [], [], [], []
         count = 0
-        while raw_polygons and len(batch) < _NORMALIZATION_BATCH_RECORDS and count < _NORMALIZATION_BATCH_VERTICES:
-            source = raw_count - len(raw_polygons)
-            polygon = raw_polygons.pop()
+        while len(batch) < _NORMALIZATION_BATCH_RECORDS and count < _NORMALIZATION_BATCH_VERTICES:
+            polygon = next(polygons, None)
+            if polygon is None:
+                exhausted = True
+                break
+            source = raw_count
+            raw_count += 1
             tag = tags.get((polygon.layer, polygon.datatype))
             if tag is not None and polygon.size:
                 batch.append(polygon.points if scale is not None else polygon)

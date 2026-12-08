@@ -12,7 +12,7 @@ from ._recovery_worker import RecoveryResourceError
 from .config import CompareConfig, LayerSpec
 from .exact_diff_markdown import PolygonInventoryDelta, _inventory_sort_key, build_polygon_inventory_delta
 from .exact_oracle import ExactOracleResult, LayerExactDiff, _fragment_sort_key, _run_checked_layer_sweeps
-from .extract import _pack_gdstk_polygons
+from .extract import _pack_gdstk_polygons, _placed_polygons
 from .gds_metadata import _metadata_from_library
 from .geometry import PolygonBuffer
 from .grid import resolve_comparison_grid
@@ -87,11 +87,58 @@ def _reject_reachable_paths(path, name):
         pending.extend(ref.cell for ref in cell.references if isinstance(ref.cell, gdstk.Cell))
 
 
-def _read_layer(metadata, name, layer, grid, present):
+def _layer_size(top):
+    """Count the expansion symbolically, without asking GDSTK for placed polygons."""
+    memo, active = {}, set()
+
+    def count(cell):
+        if cell.name in active:
+            raise ValueError("GDS hierarchy contains a reference cycle")
+        if cell.name in memo:
+            return memo[cell.name]
+        active.add(cell.name)
+        records = vertices = 0
+        for polygon in cell.polygons:
+            records += 1
+            vertices += polygon.size
+        for path in cell.paths:
+            for polygon in path.to_polygons():
+                records += 1
+                vertices += polygon.size
+        for ref in cell.references:
+            if isinstance(ref.cell, gdstk.Cell):
+                n, v = count(ref.cell)
+                copies = max(1, ref.repetition.size)
+                records += n * copies
+                vertices += v * copies
+        active.remove(cell.name)
+        memo[cell.name] = records, vertices
+        return memo[cell.name]
+
+    return count(top)
+
+
+def _read_layer(metadata, name, layer, grid, present, allowance=1 << 30):
     if present:
         tag = (layer.layer, layer.datatype)
         library = gdstk.read_gds(metadata.path, filter={tag})
-        polygons = library[name].get_polygons(apply_repetitions=True, include_paths=True, layer=tag[0], datatype=tag[1])
+        top = library[name]
+        n, vertices = _layer_size(top)
+        if 2 * (64 * n + 16 * vertices) > allowance:
+            raise RecoveryResourceError(
+                f"layer {layer.layer}:{layer.datatype} expanded packing exceeds the CPU host allowance "
+                f"({n:,} records, {vertices:,} vertices); no layer was flattened"
+            )
+        if 384 * n + 192 * vertices > min(32 << 20, allowance):
+            def placed():
+                for polygon, transforms in _placed_polygons(top, layer):
+                    if transforms:
+                        polygon = polygon.copy()
+                        for transform in transforms:
+                            polygon.transform(*transform)
+                    yield polygon
+            return _pack_gdstk_polygons(placed(), {layer}, grid, metadata.unit_m)
+        polygons = top.get_polygons(apply_repetitions=True, include_paths=True, layer=tag[0], datatype=tag[1])
         del library
     else:
         polygons = []
@@ -254,6 +301,7 @@ def _source_state(path):
 
 def _run_file_cpu_reference(
     config: CompareConfig, *, full_oracle=_run_checked_layer_sweeps, include_inventory: bool = True,
+    _layer_visitor=None,
 ) -> _CpuReference:
     if config.path_policy == PathPolicy.REPORT_ONLY:
         raise ValueError("report-only path policy cannot produce a passing extraction")
@@ -288,8 +336,14 @@ def _run_file_cpu_reference(
     exact_s = 0.0
     for layer in layers:
         read = perf_counter()
-        (a, a_stats), (b, b_stats) = (_read_layer(item, name, layer, grid, layer in available)
-                                    for item, name, available in zip(meta, tops, have))
+        # An explicit independent audit owns its own OS-limited worker, not
+        # the already-released CUDA allocator's workspace.
+        allowance = (min(config.memory_budget_bytes or (1 << 30), 1 << 30)
+                     if _layer_visitor is not None else 1 << 30)
+        a, a_stats = _read_layer(meta[0], tops[0], layer, grid, layer in have[0], allowance)
+        retained = sum(getattr(a, key).nbytes for key in
+                       ("vertices_xy", "polygon_offsets", "layer_ids", "bboxes", "flags", "source_ids"))
+        b, b_stats = _read_layer(meta[1], tops[1], layer, grid, layer in have[1], max(0, allowance - retained))
         extract_s += perf_counter() - read
         if not (a.polygon_count or b.polygon_count) and config.layers == "all":
             del a, b
@@ -301,6 +355,11 @@ def _run_file_cpu_reference(
             summary[2] += part.vertex_count
             summary[3] = max(summary[3], part.max_snap_error_dbu)
         compare = perf_counter()
+        if _layer_visitor is not None:
+            _layer_visitor(layer, a, b)
+            exact_s += perf_counter() - compare
+            del a, b
+            continue
         diff, inventory, method = _compare_layer(layer, a, b, full_oracle=full_oracle, include_inventory=include_inventory)
         del a, b
         diffs.append(diff)

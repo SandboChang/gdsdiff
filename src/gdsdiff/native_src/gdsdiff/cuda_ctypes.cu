@@ -4645,8 +4645,8 @@ int gds_cuda_context_overlap_pairs(
         }
         const std::uint64_t tiles_per_component = 1 + (polygon_count - 1) / kContextTileSize;
         const std::uint64_t tile_count = component_count * tiles_per_component;
-        if (tile_count > std::numeric_limits<std::size_t>::max() / sizeof(std::uint64_t)) {
-            throw std::overflow_error("context overlap tile count exceeds address space");
+        if (tile_count > (1u << 20)) {
+            throw std::runtime_error("context overlap search exceeds its bounded tile allowance");
         }
         check_cuda(cudaEventCreate(&event_start), "create context overlap start event");
         check_cuda(cudaEventCreate(&event_stop), "create context overlap stop event");
@@ -4692,8 +4692,8 @@ int gds_cuda_context_overlap_pairs(
             throw std::overflow_error("context overlap pair count overflow");
         }
         result->pair_count = last_offset + last_count;
-        if (result->pair_count > std::numeric_limits<std::size_t>::max() / sizeof(std::uint64_t)) {
-            throw std::overflow_error("context overlap result exceeds address space");
+        if (result->pair_count > (1u << 20)) {
+            throw std::runtime_error("context overlap exceeds its bounded pair allowance");
         }
         result->cuda_kernel_count = result->pair_count ? 2 : 1;
 

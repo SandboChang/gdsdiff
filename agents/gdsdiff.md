@@ -39,19 +39,68 @@
   For a large layout, look for `exact_fallback.cpu_hierarchy.used` and check
   `skipped_records`, `residual_records`, `context_records`, and `worker`. A
   declined streamed proof can still be followed by exact GDSTK evidence. Do
-  not use the production hierarchy result as an independent GPU audit.
+  not use the production hierarchy result as an independent GPU audit. Normal
+  CPU execution is resource-limited too; check `memory.cpu_comparison_worker`.
+  Where the optional dense host sweep is available,
+  `exact_fallback.cpu_streamed.used` identifies checked CPU replay, not
+  independent audit evidence. Check its scratch high water separately from
+  the worker's RSS and its private evidence store.
+  A budget refusal is incomplete evidence, not permission to retry by
+  flattening in an unprotected process.
 - For a fully GPU-computed diff, pass `--backend cuda --require-gpu-diff`.
   Check `backend.gpu_diff_complete`, exactness, and
   `exact_fallback.cuda_resident`. This path cannot fall back to a CPU diff.
+  For the default exact-rational convention, check mode
+  `cuda-exact-rational`, schema v2, and the rational contact, topology, and
+  download counters. Verify exact oriented coverage and allowance classes,
+  not GDSTK's rounded vertex list; verify original integer source inventory
+  and multiplicities separately. Fraction strings in `rings_dbu` are exact.
+  Do not silently substitute the legacy convention, CPU, or a cached verdict.
+  To reproduce an archived v1 result, explicitly select `--coverage-convention
+  legacy-rounded`. The following sweep and replay diagnostics apply to that
+  convention only.
   Check `swept_layers`, the orthogonal and diagonal group counts, and
   `sparse_decline` before inferring the coverage scope. If CUDA replays a
   declined proof, check band counts, the largest arena, and `replay_failure`
   separately from actual peaks. Y-separated replay keeps the source order
   and full-layer rounding convention; do not replace it with cropped input.
+  A complete closed-band proof can resolve disjoint groups without replay.
+  It retains unchanged polygons' scan levels and repeated levels caused by
+  horizontal promotions. Ambiguous subgroup ordering may use a bounded
+  device tape with a verified subsequence of the whole band's events.
+  A combined projected submission may group several closed Y ranges;
+  its decline does not combine those ranges in the fallback sweep.
+  If any group remains unproved, the dense path keeps the entire band,
+  including the other groups' scanbeams and intersection ordering.
+  Source inventory spill is separate from spatial coverage admission.
+  The indexed GPU arrangement works from exact contacts, not sampled
+  pixels. Its work counters alone do not prove which coverage was used;
+  verify the final groups and any rounded-band recovery.
   Use
   `--memory-budget-bytes` for a strict working-allocation limit. A rejected
   request is not an observed peak; distinguish the host/device ledgers from
   fresh-process RSS and fixed CUDA runtime usage.
+  Put large final artifacts on a disk-backed output path. Linux private
+  spills and CPU recovery reject RAM-backed temporary filesystems and use
+  a disk-backed temp directory, or report that none is available.
+  For dense jobs capture stderr progress in a fresh output directory. Compare
+  per-stage peaks and the private inventory spill separately. On-disk bytes,
+  local cell counts and the number of layers edited do not bound the expanded
+  source-vertex multiset or the live shared sweep. Do not narrow layers, crop,
+  replace the wafer by one instance, or add an audit to make a failing normal
+  reproduction appear conclusive.
+  For dense performance, distinguish active-edge traversal, contour joins,
+  output classification, and serialization. A topology reservation is not
+  the amount used. Independent Y bands may overlap in time; use the reported
+  band wall time instead of adding overlapped task durations. Horizontal
+  interval queries must keep the original join order. CUDA can reuse
+  retired sweep-edge storage to index live contour rings during repair;
+  it must retain the original directed-edge boundary predicate and may
+  return to the linked-ring traversal at tighter budgets. Applying
+  already-ordered crossings in parallel across strict X gaps must retain
+  each part's subsequence from the shared rounded-Y sort and adjacency repair.
+  Cooperative CUDA blocks can distribute these same parts across the
+  device without changing their shared beam schedule or using a CPU diff.
   Its optional `--audit-cpu-oracle` rereads and packs one layer at a time after
   GPU cleanup. It uses the checked unsplit GDSTK sweep where needed and skips
   unchanged records or separates work only with an independent exact proof.
@@ -100,10 +149,11 @@
   sidecar ids, hashes, bbox, area, and short previews.
 - The sidecar is the lossless source for full changed vertices.
 - When checking CPU/GPU parity, compare all direction-, layer-, and
-  datatype-specific vertices and inventory multiplicities, not just areas.
-  An exact loop may start at a different vertex or run in reverse across
-  engines. Normalize only that order for verification; do not drop vertices
-  or assume equal hashes prove the comparison is correct.
+  datatype-specific filled boundaries and source inventory multiplicities,
+  not just areas. An exact loop may start at a different vertex or run in
+  reverse across engines. When conventions differ near off-grid crossings,
+  verify the exact boundary against the original geometry, not a rounded
+  vertex list. Do not assume equal hashes prove comparison correctness.
 - Geometry validation that needs an output diff Markdown file should generate it
   through `gdsdiff`.
 - Treat generated diff Markdown and JSONL sidecars as temporary review
@@ -116,7 +166,10 @@
 
 - Minimize LLM context by reading staged sections instead of blindly ingesting
   the whole file.
-- First read:
+- For rational v2, start with the verdict, layer counts and exact areas in
+  `report.json`. Use `Filled Coverage` and `Source Polygon Inventory` for
+  targeted review, and the corresponding JSONL records for exact coordinates.
+- For rounded v1, first read:
   - `Comparator Evidence`
   - `Agent Minimal Read`
   - `Agent Review Checklist`
@@ -157,6 +210,10 @@
   policy, output artifacts, and cache conditions the same across variants.
   Warm up once and measure at least seven fresh CLI invocations for a CLI
   wall-time claim.
+- For an absolute GPU wall-time target, qualify each input pair separately
+  with `--full-wall-limit`. It includes artifact writes and process exit;
+  never substitute a chip, a geometry-only timing, or an aggregate over
+  multiple file pairs. Report host CPU time separately from wall time.
 - Read the coverage mode separately from the backend name. The sparse
   CUDA/`gdstk` route performs real GPU record comparison but computes
   coverage on CPU. Use the [report timing guide](../docs/gdsdiff_report.md#read-timings)

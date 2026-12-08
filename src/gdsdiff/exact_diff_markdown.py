@@ -5,9 +5,11 @@ import json
 from collections import Counter, defaultdict
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from heapq import nsmallest
 from pathlib import Path
+import sys
 from tempfile import TemporaryDirectory
-from typing import Callable, Iterable, Mapping
+from typing import Callable, Iterable, Mapping, Sequence
 
 from .exact_oracle import format_twice_area
 from .geometry import PolygonBuffer, polygon_bbox, polygon_twice_area
@@ -65,6 +67,58 @@ class _PackedInventorySummary:
     @property
     def changed_count(self) -> int:
         return self.removed_count + self.added_count
+
+
+@dataclass
+class _DirectionSummary:
+    count: int = 0
+    twice_area: int = 0
+    bbox: tuple[int, int, int, int] | None = None
+
+    def add(self, component):
+        self.count += 1
+        self.twice_area += component.twice_area
+        if self.bbox is None:
+            self.bbox = component.bbox
+        else:
+            x0, y0, x1, y1 = self.bbox
+            a, b, c, d = component.bbox
+            self.bbox = min(x0, a), min(y0, b), max(x1, c), max(y1, d)
+
+
+class _CoverageDigest:
+    def __init__(self, components, limit, observe=None):
+        self.shown = []
+        self.layers = defaultdict(lambda: (_DirectionSummary(), _DirectionSummary()))
+        self.by_direction = Counter()
+        self.areas = Counter()
+        self.count = 0
+        largest = {}
+
+        def largest_key(component):
+            return -abs(component.twice_area), _component_sort_key(component)
+
+        def collect():
+            for component in components:
+                direction = component.direction
+                self.count += 1
+                self.by_direction[_coverage_direction_label(direction)] += 1
+                self.areas[direction] += component.twice_area
+                self.layers[component.layer][direction == DifferenceDirection.ADDITION].add(component)
+                keep = limit is None or len(self.shown) < max(limit, 0)
+                if keep:
+                    self.shown.append(component)
+                if observe is not None:
+                    observe(component, self.count, keep)
+                key = largest_key(component)
+                if direction not in largest or key < largest[direction][0]:
+                    largest[direction] = key, component
+                yield component
+
+        self.largest = tuple(nsmallest(DEFAULT_DIGEST_COMPONENT_LIMIT, collect(), key=largest_key))
+        self.largest_directional = tuple(largest[d][1] for d in
+                                         (DifferenceDirection.REMOVAL, DifferenceDirection.ADDITION) if d in largest)
+        self.twice_area = sum(self.areas.values())
 
 
 def build_polygon_inventory_delta(old_buffer: PolygonBuffer, new_buffer: PolygonBuffer) -> PolygonInventoryDelta:
@@ -163,12 +217,12 @@ def render_exact_diff_markdown(
     sidecar_refs: Mapping[object, str] | None = None,
     generated_at: datetime | None = None,
     _packed_inventory: _PackedInventorySummary | None = None,
+    _digest: _CoverageDigest | None = None,
 ) -> str:
     """Render a deterministic, LLM-friendly Markdown diff from classified exact components."""
     generated_at = generated_at or datetime.now(timezone.utc)
-    components = _components(policy_result)
-    shown_components = components if component_limit is None else components[: max(component_limit, 0)]
-    coverage_twice_area = _coverage_twice_area(components)
+    digest = _digest or _CoverageDigest(_components(policy_result), component_limit)
+    coverage_twice_area = digest.twice_area
     inventory_summary = polygon_inventory_delta if _packed_inventory is None else _packed_inventory
     inventory_changed = inventory_summary is not None and inventory_summary.changed_count > 0
     evidence_status = _neutral_evidence_status(
@@ -190,12 +244,12 @@ def render_exact_diff_markdown(
         f"- coverage_changed: `{str(coverage_twice_area != 0).lower()}`",
         f"- inventory_changed: `{str(inventory_changed).lower()}`",
         f"- coverage_equal_but_inventory_changed: `{str(coverage_twice_area == 0 and inventory_changed).lower()}`",
-        f"- coverage_before_only_area_dbu2: `{format_twice_area(_coverage_direction_twice_area(components, DifferenceDirection.REMOVAL))}`",
-        f"- coverage_after_only_area_dbu2: `{format_twice_area(_coverage_direction_twice_area(components, DifferenceDirection.ADDITION))}`",
+        f"- coverage_before_only_area_dbu2: `{format_twice_area(digest.areas[DifferenceDirection.REMOVAL])}`",
+        f"- coverage_after_only_area_dbu2: `{format_twice_area(digest.areas[DifferenceDirection.ADDITION])}`",
         f"- coverage_xor_area_dbu2: `{format_twice_area(coverage_twice_area)}`",
         f"- layer_count: `{len(policy_result.layers)}`",
-        f"- coverage_component_count: `{len(components)}`",
-        f"- component_count: `{len(components)}`",
+        f"- coverage_component_count: `{digest.count}`",
+        f"- component_count: `{digest.count}`",
         f"- polygon_inventory_delta_count: `{inventory_summary.changed_count if inventory_summary is not None else 'not-recorded'}`",
         f"- vertex_sidecar_path: `{sidecar_path_text}`",
         "",
@@ -212,17 +266,16 @@ def render_exact_diff_markdown(
     lines.extend(
         _render_agent_minimal_read(
             policy_result,
-            components,
+            digest,
             polygon_inventory_delta=inventory_summary,
-            digest_component_limit=DEFAULT_DIGEST_COMPONENT_LIMIT,
             exact_verification_complete=exact_verification_complete,
         )
     )
     lines.extend(_render_agent_review_checklist())
-    lines.extend(_render_layer_summary(policy_result))
+    lines.extend(_render_layer_summary(policy_result, digest))
     lines.extend(
         _render_components(
-            shown_components,
+            digest.shown,
             vertex_limit=vertex_limit,
             detail_mode=component_detail_mode,
             sidecar_refs=sidecar_refs,
@@ -242,7 +295,7 @@ def render_exact_diff_markdown(
     if _packed_inventory is not None:
         lines.extend(_render_packed_inventory_header(_packed_inventory, coverage_twice_area))
     else:
-        lines.extend(_component_truncation(len(components), len(shown_components)))
+        lines.extend(_component_truncation(digest.count, len(digest.shown)))
     return "\n".join(lines) + "\n"
 
 
@@ -260,10 +313,9 @@ def _component_truncation(count: int, shown: int) -> list[str]:
 
 def _render_agent_minimal_read(
     policy_result: PolicyClassificationResult,
-    components: tuple[ClassifiedComponent, ...],
+    digest: _CoverageDigest,
     *,
     polygon_inventory_delta: PolygonInventoryDelta | _PackedInventorySummary | None,
-    digest_component_limit: int,
     exact_verification_complete: bool,
 ) -> list[str]:
     coverage_twice_area = policy_result.expected_twice_area + policy_result.unexpected_twice_area
@@ -273,8 +325,6 @@ def _render_agent_minimal_read(
         inventory_changed=inventory_changed,
         exact_verification_complete=exact_verification_complete,
     )
-    count_by_direction = Counter(_coverage_direction_label(component.direction) for component in components)
-    largest = tuple(sorted(components, key=lambda component: (-abs(component.twice_area), _component_sort_key(component)))[:digest_component_limit])
     lines = [
         "## Agent Minimal Read",
         "",
@@ -288,17 +338,17 @@ def _render_agent_minimal_read(
         f"- inventory_changed: `{str(inventory_changed).lower()}`",
         f"- coverage_equal_but_inventory_changed: `{str(coverage_twice_area == 0 and inventory_changed).lower()}`",
         f"- inventory_delta_count: `{polygon_inventory_delta.changed_count if polygon_inventory_delta is not None else 'not-recorded'}`",
-        f"- coverage_component_count: `{len(components)}`",
+        f"- coverage_component_count: `{digest.count}`",
     ]
-    lines.append(f"- coverage_component_counts_by_direction: `{_coverage_direction_count_text(count_by_direction)}`")
+    lines.append(f"- coverage_component_counts_by_direction: `{_coverage_direction_count_text(digest.by_direction)}`")
     lines.append("")
-    lines.extend(_render_agent_layer_digest(policy_result))
-    lines.extend(_render_agent_largest_component_digest(largest, total_count=len(components)))
-    lines.extend(_render_agent_largest_directional_component_digest(components))
+    lines.extend(_render_agent_layer_digest(policy_result, digest))
+    lines.extend(_render_agent_largest_component_digest(digest.largest, total_count=digest.count))
+    lines.extend(_render_agent_largest_directional_component_digest(digest.largest_directional))
     return lines
 
 
-def _render_agent_layer_digest(policy_result: PolicyClassificationResult) -> list[str]:
+def _render_agent_layer_digest(policy_result: PolicyClassificationResult, digest: _CoverageDigest) -> list[str]:
     lines = [
         "### Affected Layer Digest",
         "",
@@ -306,23 +356,20 @@ def _render_agent_layer_digest(policy_result: PolicyClassificationResult) -> lis
         "|---:|---:|---:|---:|---:|---:|---:|---|---|---|---:|",
     ]
     for layer in policy_result.layers:
-        exact_twice_area = _coverage_twice_area(layer.components)
-        before_components = _coverage_direction_components(layer.components, DifferenceDirection.REMOVAL)
-        after_components = _coverage_direction_components(layer.components, DifferenceDirection.ADDITION)
-        bboxes = [component.bbox for component in layer.components]
-        bbox_union = _bbox_union(bboxes)
+        before, after = digest.layers[layer.layer]
+        bbox_union = _bbox_union(tuple(box for box in (before.bbox, after.bbox) if box is not None))
         lines.append(
             "| {layer} | {datatype} | {area} | {before_area} | {after_area} | {before_count} | {after_count} | `{before_bbox}` | `{after_bbox}` | `{bbox}` | {count} |".format(
                 layer=layer.layer.layer,
                 datatype=layer.layer.datatype,
-                area=format_twice_area(exact_twice_area),
-                before_area=format_twice_area(_coverage_twice_area(before_components)),
-                after_area=format_twice_area(_coverage_twice_area(after_components)),
-                before_count=len(before_components),
-                after_count=len(after_components),
-                before_bbox=_bbox_json(_bbox_union(tuple(component.bbox for component in before_components))),
-                after_bbox=_bbox_json(_bbox_union(tuple(component.bbox for component in after_components))),
-                count=len(layer.components),
+                area=format_twice_area(before.twice_area + after.twice_area),
+                before_area=format_twice_area(before.twice_area),
+                after_area=format_twice_area(after.twice_area),
+                before_count=before.count,
+                after_count=after.count,
+                before_bbox=_bbox_json(before.bbox),
+                after_bbox=_bbox_json(after.bbox),
+                count=before.count + after.count,
                 bbox=_bbox_json(bbox_union),
             )
         )
@@ -375,17 +422,7 @@ def _render_agent_largest_directional_component_digest(
         "| direction | layer | datatype | bbox_dbu | area_dbu2 | vertex_count | points_sha256 |",
         "|---|---:|---:|---|---:|---:|---|",
     ]
-    rows = []
-    for direction in (DifferenceDirection.REMOVAL, DifferenceDirection.ADDITION):
-        direction_components = _coverage_direction_components(components, direction)
-        if direction_components:
-            rows.append(
-                sorted(
-                    direction_components,
-                    key=lambda component: (-abs(component.twice_area), _component_sort_key(component)),
-                )[0]
-            )
-    for component in rows:
+    for component in components:
         lines.append(
             "| `{direction}` | {layer} | {datatype} | `{bbox}` | `{area}` | {vertex_count} | `{sha}` |".format(
                 direction=_coverage_direction_label(component.direction),
@@ -397,7 +434,7 @@ def _render_agent_largest_directional_component_digest(
                 sha=_points_hash(component),
             )
         )
-    if not rows:
+    if not components:
         lines.append("| - | - | - | `none` | 0 | 0 | `none` |")
     lines.append("")
     return lines
@@ -436,13 +473,16 @@ def write_exact_diff_markdown(
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     sidecar_path = Path(vertex_sidecar_path) if vertex_sidecar_path is not None else _default_vertex_sidecar_path(path)
-    sidecar_refs = _write_vertex_sidecar(
-        policy_result,
-        polygon_inventory_delta=polygon_inventory_delta,
-        path=sidecar_path,
-    )
-    path.write_text(
-        render_exact_diff_markdown(
+    sidecar_path.parent.mkdir(parents=True, exist_ok=True)
+    for target in (path, sidecar_path):
+        if target.is_dir():
+            raise IsADirectoryError(target)
+    with TemporaryDirectory(dir=path.parent, prefix=".gdsdiff-markdown-") as md_dir, \
+            TemporaryDirectory(dir=sidecar_path.parent, prefix=".gdsdiff-vertices-") as side_dir:
+        temp_md, temp_sidecar = Path(md_dir) / "report", Path(side_dir) / "vertices"
+        sidecar_refs = _write_vertex_sidecar(policy_result, polygon_inventory_delta=polygon_inventory_delta,
+                                             path=temp_sidecar)
+        temp_md.write_text(render_exact_diff_markdown(
             policy_result,
             title=title,
             source_mode=source_mode,
@@ -455,9 +495,9 @@ def write_exact_diff_markdown(
             vertex_sidecar_path=sidecar_path,
             sidecar_refs=sidecar_refs,
             generated_at=generated_at,
-        ),
-        encoding="utf-8",
-    )
+        ), encoding="utf-8")
+        temp_sidecar.replace(sidecar_path)
+        temp_md.replace(path)
     return ExactDiffMarkdownWriteResult(path=path, component_count=len(_components(policy_result)), vertex_sidecar_path=sidecar_path)
 
 
@@ -469,7 +509,10 @@ def _write_packed_exact_diff_markdown(
     source_mode: str,
     inventory: _PackedInventorySummary,
     append_inventory: Callable[[Path, Path, int], None],
+    append_coverage: Callable[[Path], None] | None = None,
+    prepared_coverage: tuple[_CoverageDigest, Mapping[object, str]] | None = None,
     generated_at: datetime | None = None,
+    ordered_components: Iterable[ClassifiedComponent] | None = None,
 ) -> ExactDiffMarkdownWriteResult:
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -478,18 +521,59 @@ def _write_packed_exact_diff_markdown(
         if target.is_dir():
             raise IsADirectoryError(target)
     count = sum(len(layer.expected_components) + len(layer.unexpected_components) for layer in policy.layers)
+    progress = count + inventory.changed_count >= 65536
+
+    def report(stage, done, total):
+        if progress:
+            print(f"gdsdiff: {stage} work={done}/{total}", file=sys.stderr, flush=True)
+
     with TemporaryDirectory(dir=path.parent, prefix=".gdsdiff-evidence-") as directory:
         temp_md, temp_sidecar = Path(directory) / "diff.md", Path(directory) / "vertices.jsonl"
-        refs = _write_vertex_sidecar(policy, polygon_inventory_delta=None, path=temp_sidecar)
+        report("write-coverage-sidecar", 0, count)
+        if prepared_coverage is not None:
+            if append_coverage is None:
+                raise ValueError("missing complete coverage writer")
+            digest, refs = prepared_coverage
+        else:
+            refs = {}
+            boundary = None
+            with temp_sidecar.open("w", encoding="utf-8") as handle:
+                def write(component, index, shown):
+                    nonlocal boundary
+                    if shown:
+                        refs[component] = f"coverage-{index:06d}"
+                        boundary = component
+                    elif component == boundary:
+                        # The existing Markdown contract links an equal component
+                        # to its last sidecar row, including after the preview.
+                        refs[boundary] = f"coverage-{index:06d}"
+                    else:
+                        boundary = None
+                    if append_coverage is None:
+                        _write_sidecar_row(handle, component, f"coverage-{index:06d}", "coverage_component",
+                                           _coverage_direction_label(component.direction),
+                                           component.layer.layer, component.layer.datatype)
+                        if index % 65536 == 0:
+                            report("write-coverage-sidecar", index, count)
+
+                rows = _components(policy) if ordered_components is None else ordered_components
+                digest = _CoverageDigest(rows, DEFAULT_COMPONENT_RECORD_LIMIT, write)
+        if digest.count != count:
+            raise ValueError("classified sidecar row count differs from the complete evidence")
+        if append_coverage is not None:
+            append_coverage(temp_sidecar)
+        report("write-coverage-sidecar", count, count)
         temp_md.write_text(
             render_exact_diff_markdown(
                 policy, title=title, source_mode=source_mode, vertex_sidecar_path=sidecar, sidecar_refs=refs,
-                _packed_inventory=inventory, generated_at=generated_at,
+                _packed_inventory=inventory, generated_at=generated_at, _digest=digest,
             ),
             encoding="utf-8",
         )
         if inventory.changed_count:
+            report("write-inventory-sidecar", 0, inventory.changed_count)
             append_inventory(temp_md, temp_sidecar, DEFAULT_VERTEX_INLINE_LIMIT)
+            report("write-inventory-sidecar", inventory.changed_count, inventory.changed_count)
         ending = ([""] if inventory.changed_count else []) + _component_truncation(count, DEFAULT_COMPONENT_RECORD_LIMIT)
         if ending:
             with temp_md.open("a", encoding="utf-8") as handle:
@@ -499,7 +583,7 @@ def _write_packed_exact_diff_markdown(
     return ExactDiffMarkdownWriteResult(path, count, sidecar)
 
 
-def _render_layer_summary(policy_result: PolicyClassificationResult) -> list[str]:
+def _render_layer_summary(policy_result: PolicyClassificationResult, digest: _CoverageDigest) -> list[str]:
     lines = ["## Layer Summary", ""]
     if not policy_result.layers:
         lines.append("- no differences")
@@ -512,19 +596,18 @@ def _render_layer_summary(policy_result: PolicyClassificationResult) -> list[str
         ]
     )
     for layer in policy_result.layers:
-        before_components = _coverage_direction_components(layer.components, DifferenceDirection.REMOVAL)
-        after_components = _coverage_direction_components(layer.components, DifferenceDirection.ADDITION)
+        before, after = digest.layers[layer.layer]
         lines.append(
             "| {layer} | {datatype} | {before} | {after} | {before_count} | {after_count} | `{before_bbox}` | `{after_bbox}` | {count} |".format(
                 layer=layer.layer.layer,
                 datatype=layer.layer.datatype,
-                before=format_twice_area(_coverage_twice_area(before_components)),
-                after=format_twice_area(_coverage_twice_area(after_components)),
-                before_count=len(before_components),
-                after_count=len(after_components),
-                before_bbox=_bbox_json(_bbox_union(tuple(component.bbox for component in before_components))),
-                after_bbox=_bbox_json(_bbox_union(tuple(component.bbox for component in after_components))),
-                count=len(layer.components),
+                before=format_twice_area(before.twice_area),
+                after=format_twice_area(after.twice_area),
+                before_count=before.count,
+                after_count=after.count,
+                before_bbox=_bbox_json(before.bbox),
+                after_bbox=_bbox_json(after.bbox),
+                count=before.count + after.count,
             )
         )
     lines.append("")
@@ -692,7 +775,7 @@ def _render_inventory_layer_summary(delta: PolygonInventoryDelta) -> list[str]:
 
 
 def _render_components(
-    components: tuple[ClassifiedComponent, ...],
+    components: Sequence[ClassifiedComponent],
     *,
     vertex_limit: int | None,
     detail_mode: str,
@@ -813,13 +896,6 @@ def _bbox_json(bbox: tuple[int, int, int, int] | None) -> str:
     return json.dumps(list(bbox), separators=(",", ":"))
 
 
-def _coverage_direction_components(
-    components: tuple[ClassifiedComponent, ...],
-    direction: DifferenceDirection,
-) -> tuple[ClassifiedComponent, ...]:
-    return tuple(component for component in components if component.direction == direction)
-
-
 def _coverage_direction_count_text(counts: Counter[str]) -> str:
     if not counts:
         return "none"
@@ -832,9 +908,23 @@ def _coverage_direction_count_text(counts: Counter[str]) -> str:
     return ", ".join(parts)
 
 
-def _points_hash(component: ClassifiedComponent) -> str:
-    payload = json.dumps([list(point) for point in component.points], separators=(",", ":")).encode("utf-8")
-    return hashlib.sha256(payload).hexdigest()
+_VERTEX_CHUNK = 1024
+
+
+def _vertex_chunks(points):
+    yield "["
+    for first in range(0, len(points), _VERTEX_CHUNK):
+        if first:
+            yield ","
+        yield json.dumps(points[first:first + _VERTEX_CHUNK], separators=(",", ":"))[1:-1]
+    yield "]"
+
+
+def _points_hash(component: ClassifiedComponent | PolygonInventoryRecord) -> str:
+    digest = hashlib.sha256()
+    for chunk in _vertex_chunks(component.points):
+        digest.update(chunk.encode("ascii"))
+    return digest.hexdigest()
 
 
 def _polygon_inventory_index(
@@ -903,8 +993,7 @@ def _inventory_sort_key(record: PolygonInventoryRecord) -> tuple[object, ...]:
 
 
 def _inventory_points_hash(record: PolygonInventoryRecord) -> str:
-    payload = json.dumps([list(point) for point in record.points], separators=(",", ":")).encode("utf-8")
-    return hashlib.sha256(payload).hexdigest()
+    return _points_hash(record)
 
 
 def _canonical_inventory_points(points: tuple[tuple[int, int], ...]) -> tuple[tuple[int, int], ...]:
@@ -955,17 +1044,6 @@ def _is_axis_aligned_rectangle_points(points: tuple[tuple[int, int], ...]) -> bo
         return False
     return (len({x for x, _ in points}) == 2 and len({y for _, y in points}) == 2 and
             all(x == u or y == v for (x, y), (u, v) in zip(points, points[1:] + points[:1])))
-
-
-def _coverage_twice_area(components: tuple[ClassifiedComponent, ...]) -> int:
-    return sum(component.twice_area for component in components)
-
-
-def _coverage_direction_twice_area(
-    components: tuple[ClassifiedComponent, ...],
-    direction: DifferenceDirection,
-) -> int:
-    return sum(component.twice_area for component in components if component.direction == direction)
 
 
 def _neutral_evidence_status(
@@ -1030,47 +1108,28 @@ def _write_vertex_sidecar(
         for index, component in enumerate(components, start=1):
             record_id = f"coverage-{index:06d}"
             refs[component] = record_id
-            handle.write(
-                json.dumps(
-                    {
-                        "id": record_id,
-                        "kind": "coverage_component",
-                        "direction": _coverage_direction_label(component.direction),
-                        "layer": component.layer.layer,
-                        "datatype": component.layer.datatype,
-                        "bbox_dbu": list(component.bbox),
-                        "area_dbu2": component.area_dbu2_string,
-                        "twice_area_dbu2": component.twice_area,
-                        "vertex_count": len(component.points),
-                        "points_sha256": _points_hash(component),
-                        "vertices_dbu": [list(point) for point in component.points],
-                    },
-                    sort_keys=True,
-                    separators=(",", ":"),
-                )
-                + "\n"
-            )
+            _write_sidecar_row(handle, component, record_id, "coverage_component",
+                               _coverage_direction_label(component.direction), component.layer.layer, component.layer.datatype)
         for index, record in enumerate(inventory_records, start=1):
             record_id = f"inventory-{index:06d}"
             refs[record] = record_id
-            handle.write(
-                json.dumps(
-                    {
-                        "id": record_id,
-                        "kind": "source_polygon_inventory",
-                        "direction": _inventory_direction_label(record.direction),
-                        "layer": record.layer,
-                        "datatype": record.datatype,
-                        "bbox_dbu": list(record.bbox),
-                        "area_dbu2": record.area_dbu2_string,
-                        "twice_area_dbu2": record.twice_area,
-                        "vertex_count": len(record.points),
-                        "points_sha256": _inventory_points_hash(record),
-                        "vertices_dbu": [list(point) for point in record.points],
-                    },
-                    sort_keys=True,
-                    separators=(",", ":"),
-                )
-                + "\n"
-            )
+            _write_sidecar_row(handle, record, record_id, "source_polygon_inventory",
+                               _inventory_direction_label(record.direction), record.layer, record.datatype)
     return refs
+
+
+def _write_sidecar_row(handle, record, record_id, kind, direction, layer, datatype):
+    points = record.points
+    # vertices_dbu is last in canonical sorted-key order. Hash small paths
+    # from the same string we emit; large contours need only one chunk live.
+    small = json.dumps(points[:], separators=(",", ":")) if len(points) <= _VERTEX_CHUNK else None
+    digest = hashlib.sha256(small.encode("ascii")).hexdigest() if small is not None else _points_hash(record)
+    header = {"id": record_id, "kind": kind, "direction": direction, "layer": layer, "datatype": datatype,
+              "bbox_dbu": record.bbox, "area_dbu2": record.area_dbu2_string, "twice_area_dbu2": record.twice_area,
+              "vertex_count": len(points), "points_sha256": digest}
+    handle.write(json.dumps(header, sort_keys=True, separators=(",", ":"))[:-1] + ',"vertices_dbu":')
+    if small is not None:
+        handle.write(small)
+    else:
+        handle.writelines(_vertex_chunks(points))
+    handle.write("}\n")

@@ -1,28 +1,27 @@
 from __future__ import annotations
 
-import shutil
 import subprocess
 from pathlib import Path
 
 import pytest
 
-from gdsdiff.native import nvcc_architecture_flags
+from gdsdiff.cuda_setup import inspect_cuda_toolchain
 
 
 def test_cuda_chunked_candidate_compaction_matches_whole_batch(tmp_path):
-    nvcc = shutil.which("nvcc")
-    if nvcc is None:
-        pytest.skip("nvcc is not available")
+    toolchain = inspect_cuda_toolchain()
+    if not toolchain.available:
+        pytest.skip(toolchain.reason)
     repo = Path(__file__).resolve().parents[1]
     source_dir = repo / "src" / "gdsdiff" / "native_src" / "gdsdiff"
     binary = tmp_path / "test_cuda_memory"
 
     compile_result = subprocess.run(
         [
-            nvcc,
+            toolchain.nvcc_path,
             "-std=c++20",
             "-O2",
-            *nvcc_architecture_flags(),
+            *toolchain.compile_flags,
             str(source_dir / "core.cpp"),
             str(source_dir / "cuda_assignment.cu"),
             str(source_dir / "cuda_candidates.cu"),

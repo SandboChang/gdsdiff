@@ -28,6 +28,12 @@ class EvidenceEngine(_StringEnum):
     GPU_POLYGON = "gpu-polygon"
 
 
+class CoverageConvention(_StringEnum):
+    AUTO = "auto"
+    LEGACY_ROUNDED = "legacy-rounded"
+    EXACT_RATIONAL = "exact-rational"
+
+
 class PathPolicy(_StringEnum):
     GDSTK = "gdstk"
     REJECT = "reject"

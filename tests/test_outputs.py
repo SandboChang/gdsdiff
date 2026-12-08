@@ -29,6 +29,125 @@ from gdsdiff.geometry import LayerTable, PolygonBuffer, polygon_bbox, polygon_tw
 from gdsdiff.report import build_layer_reports
 
 
+def test_vertex_json_streams_one_contour_in_bounded_chunks_and_keeps_original_bytes():
+    import hashlib
+    from io import StringIO
+    from types import SimpleNamespace
+    from gdsdiff.exact_diff_markdown import _VERTEX_CHUNK, _write_sidecar_row
+
+    class Points:
+        def __len__(self):
+            return 2 * _VERTEX_CHUNK + 1
+
+        def __getitem__(self, key):
+            assert isinstance(key, slice) and key.stop - key.start <= _VERTEX_CHUNK
+            return tuple((i, -i) for i in range(*key.indices(len(self))))
+
+    rows = Points()
+    xy = [[i, -i] for i in range(len(rows))]
+    digest = hashlib.sha256(json.dumps(xy, separators=(",", ":")).encode()).hexdigest()
+    dst = StringIO()
+    record = SimpleNamespace(points=rows, bbox=(0, -len(rows) + 1, len(rows) - 1, 0), area_dbu2_string="0", twice_area=0)
+    _write_sidecar_row(dst, record, "coverage-000001", "coverage_component", "coverage_after_only", 1, 0)
+    expected = dict(id="coverage-000001", kind="coverage_component", direction="coverage_after_only", layer=1,
+                    datatype=0, bbox_dbu=record.bbox, area_dbu2="0", twice_area_dbu2=0, vertex_count=len(rows),
+                    points_sha256=digest, vertices_dbu=xy)
+    assert dst.getvalue() == json.dumps(expected, sort_keys=True, separators=(",", ":")) + "\n"
+
+
+def test_cli_report_sample_never_builds_all_summaries_and_matches_public_api(monkeypatch):
+    from gdsdiff import report
+    from gdsdiff.policy import LayerPolicyResult
+
+    layer = LayerSpec(7, 0)
+    fragments = tuple(DiffFragment(((i, 0), (i + 1, 0), (i, 1)), (i, 0, i + 1, 1), 1) for i in range(150))
+    exact = ExactOracleResult((LayerExactDiff(layer, fragments, (), fragments),))
+    policy = classify_exact_differences(exact, ())
+    full, = build_layer_reports(exact, policy_result=policy)
+    monkeypatch.setattr(LayerPolicyResult, "components", property(lambda *_: pytest.fail("computed the full summary")))
+    with report._report_samples_only(True):
+        short, = build_layer_reports(exact, policy_result=policy)
+    assert len(short.components) == 100 and len(full.components) == 150
+    assert short.to_json() == full.to_json()
+
+
+def test_spilled_policy_preserves_preview_anchors_and_report(tmp_path):
+    from ctypes import c_int64
+    from gdsdiff import CompareConfig
+    from gdsdiff.backends.cuda_exact import ResidentEvidence, _Box, _ResidentResult, _Row, _GeometrySpill
+    from gdsdiff.cuda_diff import _classify, _materialize
+    from gdsdiff.exact_diff_markdown import _PackedInventorySummary, _write_packed_exact_diff_markdown
+    from gdsdiff.report import _report_samples_only
+
+    layer = LayerSpec(7, 0)
+    xy = ((0, 0), (1, 0), (0, 1))
+    cases = [(5, xy)] + [(2, xy)] * 101 + [(2, ((3, 0), (4, 0), (3, 1)))]
+    temporary = tmp_path / "packed"
+    data = _ResidentResult()
+    data.policy.counts.rows = len(cases)
+    data.policy.counts.vertices = 3 * len(cases)
+    with temporary.open("w+b") as stream:
+        for kind, points in cases:
+            stream.write(bytes(_Row(_Box(*polygon_bbox(points)), 1, 0, 0, 3, 0, kind)))
+            stream.write(bytes((c_int64 * 6)(*(v for point in points for v in point))))
+        stream.flush()
+        evidence = ResidentEvidence((layer,), data, geometry_spills=(None, _GeometrySpill(stream.fileno(), 3), None))
+        config = CompareConfig(tmp_path / "a.gds", tmp_path / "b.gds")
+        exact, policy = _materialize(evidence, config, packed=True)
+        full_exact, full_policy = _materialize(evidence, config)
+        assert policy.expected_twice_area == 1 and policy.unexpected_twice_area == 102
+        with _report_samples_only(True):
+            short = build_layer_reports(exact, policy_result=policy)
+        assert short[0].to_json() == build_layer_reports(full_exact, policy_result=full_policy)[0].to_json()
+
+        options = dict(title="Test", source_mode="test", inventory=_PackedInventorySummary(0, 0, ()),
+                       append_inventory=lambda *_: None, generated_at=datetime(2026, 1, 1, tzinfo=timezone.utc))
+        path = tmp_path / "exact_diff.md"
+        first = _write_packed_exact_diff_markdown(full_policy, path, **options)
+        expected = path.read_bytes(), first.vertex_sidecar_path.read_bytes()
+        second = _write_packed_exact_diff_markdown(
+            policy, path, **options,
+            ordered_components=(_classify(tag, k, f) for tag, k, f in evidence.geometry(data.policy, packed=True)),
+        )
+        assert (path.read_bytes(), second.vertex_sidecar_path.read_bytes()) == expected
+        assert b"`coverage-000102`" in expected[0]
+        stream.truncate(stream.tell() - 1)
+        with pytest.raises(ValueError, match="invalid geometry spill"):
+            tuple(evidence.geometry(data.policy, packed=True))
+
+
+def test_compatible_packets_spill_without_rebuilding_full_output():
+    from contextlib import ExitStack
+    from gdsdiff.backends.cuda_exact import (
+        ResidentEvidence, _Box, _Counts, _JoinedEvidence, _Point, _ResidentResult, _Row, _SweepResult,
+    )
+
+    count = 85
+    xy = (_Point * 3)(*(_Point(*p) for p in ((0, 0), (1, 0), (0, 1))))
+    rows = (_Row * count)(*(_Row(_Box(0, 0, 1, 1), 1, 0, 0, 3, 0, 1) for _ in range(count)))
+    # Normal resident packets pack one vertex sequence per output row.
+    points = (_Point * (count * 3))(*(p for _ in rows for p in xy))
+    for i, row in enumerate(rows):
+        row.vertex_offset = 3 * i
+    packet = _SweepResult(_Counts(count * 3, count, 0), rows, points)
+    evidence = _ResidentResult()
+    evidence.inventory = packet
+    with ExitStack() as stack:
+        joined = _JoinedEvidence(128 << 10, lambda *_: None, stack=stack, normalized_disk_bytes=0)
+        first, second = LayerSpec(3, 0), LayerSpec(8, 5)
+        joined.append(ResidentEvidence((first,), evidence), 0)
+        assert joined.size > 0
+        joined.append(ResidentEvidence((second,), evidence), 0)
+        packed = joined.finish(0)
+        assert joined.size == 0 and packed.spill_fd is not None
+        assert packed.spill_summary == ((3, 0, 0, count, 0, count), (8, 5, 0, count, 0, count))
+        converted = tuple(packed.geometry(packed.result.inventory))
+        assert len(converted) == count * 2
+        assert tuple(tag for tag, _, _ in converted) == (first,) * count + (second,) * count
+        assert all(kind == 1 and fragment.points == ((0, 0), (1, 0), (0, 1))
+                   for _, kind, fragment in converted)
+
+
 def _buffer(polygons, layer=LayerSpec(1, 0)):
     vertices = []
     offsets = [0]

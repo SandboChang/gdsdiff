@@ -197,6 +197,7 @@ def test_disagreeing_retries_are_visible_even_when_independent_cpu_completes(tmp
 
 @pytest.mark.parametrize("operation", ["and", "or"], ids=["clip", "merge"])
 def test_window_warning_discards_entire_layer_and_checks_full_replacement(tmp_path, monkeypatch, capfd, operation):
+    monkeypatch.setattr(api, "_isolated_cpu_job", api._cpu_job)
     inputs = _write_pair(tmp_path / "inputs", SIMPLE)
     reference = compare_gds_files(CompareConfig(*inputs, backend="cpu"), exact=True)
     windows = (CandidateWindow(LAYER, (0, 0, 20, 20), (-1, -1, 21, 21), 1, 1, 2, "test"),)
@@ -216,6 +217,7 @@ def test_window_warning_discards_entire_layer_and_checks_full_replacement(tmp_pa
 
 
 def test_window_and_full_layer_failure_leave_no_exact_result(tmp_path, monkeypatch):
+    monkeypatch.setattr(api, "_isolated_cpu_job", api._cpu_job)
     from gdsdiff import _recovery_worker
 
     inputs = _write_pair(tmp_path / "inputs", SIMPLE)
@@ -236,6 +238,7 @@ def test_window_and_full_layer_failure_leave_no_exact_result(tmp_path, monkeypat
 
 
 def test_policy_warning_never_publishes_classified_evidence(tmp_path, monkeypatch, capfd):
+    monkeypatch.setattr(api, "_isolated_cpu_job", api._cpu_job)
     inputs = _write_pair(tmp_path / "inputs", SIMPLE)
     output = tmp_path / "failure"
     boolean = gdstk.boolean

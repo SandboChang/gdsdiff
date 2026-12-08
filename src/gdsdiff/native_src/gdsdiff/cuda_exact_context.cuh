@@ -28,7 +28,7 @@ struct BoxTree {
     }
 
     template <class Visitor>
-    __device__ void query(Box box, unsigned layer, Visitor visit) const {
+    __device__ bool query(Box box, unsigned layer, Visitor visit, unsigned limit = UINT_MAX) const {
         for (unsigned n = 1; n;) {
             const auto node = nodes[n];
             if (layer < node.layer_min || layer > node.layer_max || !contact(node.box, box)) {
@@ -37,10 +37,14 @@ struct BoxTree {
                 n *= 2;
             } else {
                 const unsigned leaf = n - leaves;
-                if (leaf < count) visit(refs[leaf]);
+                if (leaf < count) {
+                    if (!limit--) return false;
+                    visit(refs[leaf]);
+                }
                 n = next(n);
             }
         }
+        return true;
     }
 };
 
@@ -128,14 +132,15 @@ __global__ void init_parents(unsigned* parents, unsigned count) {
     if (i < count) parents[i] = i;
 }
 
-__global__ void connect_boxes(BoxTree tree, unsigned* parents) {
+__global__ void connect_boxes(BoxTree tree, unsigned* parents, unsigned* too_dense) {
     const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= tree.count) return;
     const auto ref = tree.refs[i];
     if (ref.layer == UINT_MAX) return;
-    tree.query(ref.box, ref.layer, [=] __device__ (SpatialRef hit) {
+    const bool complete = tree.query(ref.box, ref.layer, [=] __device__ (SpatialRef hit) {
         if (hit.id < ref.id) link_boxes(parents, ref.id, hit.id);
-    });
+    }, 2048);
+    if (!complete) atomicExch(too_dense, 1u);
 }
 
 __global__ void seed_refs(const Record* records, const unsigned* seeds, unsigned count, SpatialRef* refs) {

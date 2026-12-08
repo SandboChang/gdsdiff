@@ -1,5 +1,7 @@
 #pragma once
 
+#include "cuda_edge_primitives.cuh"
+
 namespace orthogonal_coverage {
 
 // With coordinates below 2^27, segment determinants fit int64, and the
@@ -15,17 +17,6 @@ constexpr unsigned kCoalescedEdgeLimit = 4096;
 enum Error : unsigned {
     kOk = 0, kInput, kSplitBudget, kArcBudget, kDiagonal, kOffGrid,
     kBoundaryTopology, kWinding, kBridge, kFractionalCrossing,
-};
-
-struct Point {
-    int x, y;
-
-    __device__ bool operator==(Point b) const { return x == b.x && y == b.y; }
-    __device__ bool operator<(Point b) const { return x < b.x || (x == b.x && y < b.y); }
-};
-
-struct Box {
-    int x0, y0, x1, y1;
 };
 
 struct Poly {
@@ -85,32 +76,6 @@ struct Fragment {
     int direction;
 };
 
-using Wide = __int128;
-
-struct Param {
-    std::int64_t numerator, denominator;
-
-    __device__ bool operator<(Param b) const {
-        return static_cast<Wide>(numerator) * b.denominator < static_cast<Wide>(b.numerator) * denominator;
-    }
-};
-
-__device__ std::int64_t cross(int ax, int ay, int bx, int by) {
-    return static_cast<std::int64_t>(ax) * by - static_cast<std::int64_t>(ay) * bx;
-}
-
-__device__ Box bounds(Point p, Point q) {
-    return {min(p.x, q.x), min(p.y, q.y), max(p.x, q.x), max(p.y, q.y)};
-}
-
-__device__ void extend(Box& box, Point p) {
-    box = {min(box.x0, p.x), min(box.y0, p.y), max(box.x1, p.x), max(box.y1, p.y)};
-}
-
-__device__ bool contact(Box a, Box b) {
-    return a.x0 <= b.x1 && b.x0 <= a.x1 && a.y0 <= b.y1 && b.y0 <= a.y1;
-}
-
 struct Index {
     const PolyRef* refs;
     const Box* boxes;
@@ -121,10 +86,6 @@ struct Index {
         return 0;
     }
 };
-
-__device__ unsigned leaf_count(unsigned polygons) {
-    return polygons <= 1 ? 1 : 1u << (32 - __clz(polygons - 1));
-}
 
 __device__ void add_split(Param& next, Param cur, std::int64_t n, std::int64_t d) {
     if (d < 0) { d = -d; n = -n; }

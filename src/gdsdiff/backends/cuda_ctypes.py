@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import ctypes
 import os
-import subprocess
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
@@ -12,8 +11,8 @@ import numpy as np
 from ..config import LayerSpec
 from ..exact_oracle import DiffFragment
 from ..geometry import PolygonBuffer
-from ..native import nvcc_architecture_flags, resolve_nvcc_path
-from ..native_cache import content_addressed_library_path, ensure_cached_native_library, native_cache_dir
+from ..native import cuda_devices_hidden, nvcc_architecture_flags, resolve_nvcc_path
+from ..native_cache import content_addressed_library_path, ensure_cached_native_library, native_cache_dir, run_native_compiler
 from ..polygon_components import PolygonComponent
 from ..tiling import CpuTilePrefilterResult, OversizedPolygon, TileConfig, TileKey
 
@@ -248,6 +247,8 @@ def run_cuda_ctypes_tile_prefilter(
 
 
 def cuda_ctypes_available() -> bool:
+    if cuda_devices_hidden():
+        return False
     try:
         _load_library()
     except CudaCtypesUnavailable:
@@ -1127,6 +1128,8 @@ def _polygon_record_transfer_bytes(*packed_buffers: dict[str, np.ndarray]) -> in
 
 @lru_cache(maxsize=1)
 def _load_library() -> ctypes.CDLL:
+    if cuda_devices_hidden():
+        raise CudaCtypesUnavailable("no CUDA devices are visible")
     path = _library_path()
     library = ctypes.CDLL(str(path))
     library.gds_cuda_prefilter.argtypes = [
@@ -1373,7 +1376,7 @@ def _build_library(path: Path) -> None:
         str(path),
     ]
     try:
-        completed = subprocess.run(command, check=False, text=True, capture_output=True)
+        completed = run_native_compiler(command)
     except FileNotFoundError as exc:
         raise CudaCtypesUnavailable("nvcc is not available") from exc
     if completed.returncode != 0:

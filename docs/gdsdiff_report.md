@@ -1,6 +1,7 @@
 # gdsdiff Report
 
-Reports use schema `gdsdiff-report-v1`.
+Rounded comparison reports use `gdsdiff-report-v1`. Exact-rational
+comparisons use `gdsdiff-report-v2`.
 
 Important top-level fields:
 
@@ -45,25 +46,66 @@ the exact disk-backed proof, which can keep zero-pitch repetitions symbolic.
 `changed_records` is the complete inventory delta, and `context_records` and
 `context_vertices` describe the geometry retained for coverage. `worker`
 contains the enforced `address_space_limit_bytes` on Linux/macOS or
-`commit_limit_bytes` on Windows, and measured RSS when available. When
+`commit_limit_bytes` on Windows, and measured RSS when available. On Linux,
+`peak_address_space_bytes` measures virtual mappings, not physical RAM. When
 macOS needs to account for startup reservations, the limit on additional
 address space is also reported as `address_space_growth_limit_bytes`.
 `index_accounted_bytes` is a working allocation estimate, not an RSS reading.
 If the path is declined, check `decline_reason` and the final engine. A failed
 GPU attempt may have an earlier, separate RAM peak before CPU fallback begins.
+Large normal comparisons can also report `exact_fallback.cpu_streamed.used`
+and engine `cpu-streamed-checked`. This is a checked host replay after GDSTK
+normalization, not the independent audit. Its `peak_scratch_bytes` and
+`largest_scratch_allocation_bytes` exclude geometry already packed by the
+worker. `evidence_spill_peak_bytes` measures the private disk store, not RSS.
 
 For `--require-gpu-diff`, check `backend.gpu_diff_complete` and
-`exact_verification_complete`. Both must be true. Mode `cuda-exact-resident`
-uses device inventory, context proof, directional coverage and policy without
-CPU fallback. `exact_fallback.cuda_resident` reports verified cell reuse,
+`exact_verification_complete`. Both must be true. The default is
+[`cuda-exact-rational`](#exact-rational-coverage). Legacy-rounded mode
+`cuda-exact-resident` also uses CUDA for source inventory, directional coverage
+and policy without CPU fallback. Its `exact_fallback.cuda_resident` reports verified cell reuse,
 inventory proof batches, `orthogonal_groups`, `diagonal_groups`, and the subset
-`mixed_diagonal_groups` that retained context from both inputs. `swept_layers`
+`mixed_diagonal_groups` that retained context from both inputs.
+`routed_inventory_records` counts occurrences sent to complete world-X
+proof batches after one hierarchy walk. `indexed_contact_vertices` and
+`boundary_graph_arcs` count work submitted to the GPU edge index and
+endpoint graph, respectively. They include attempted work; check the
+completed coverage groups and replay telemetry for the final path.
+`projected_groups` counts independent rounded groups completed against
+the original band schedule; `projected_declines` counts rejected attempts
+to use a subgroup's local crossing order. A decline can be resolved by the
+device's shared crossing tape; it does not by itself imply a replay or CPU
+fallback.
+During replay, `replay-paired-crossing-beams` counts part/beam pairs whose
+disjoint adjacent swaps were verified in parallel. Those contacts still use
+the shared rounded intersection order; the counter is not a whole-band proof.
+`swept_layers`
 counts layers evaluated with the general sweep convention. When replay is
 needed, `replay_bands`, `replay_identical_bands`, `replay_largest_vertices`,
 and `replay_largest_workspace` describe the admitted work. Bands are separated
 by strict Y gaps; no record is cropped at a band boundary. A declined local
 proof leaves unrelated certified groups in place when they lie outside the
-replayed bands. It cannot publish a partial result. `coverage_batches` counts
+replayed bands. `streamed_directions` counts dense directional sweeps that
+recycle input edge slots as whole polygons leave the active Y range.
+`replay_largest_edge_pool` and `replay_largest_topology_reservation` are
+separate byte reservations; `replay_largest_topology_used` shows the
+allocator bytes actually used by the contours, apart from unused reserve.
+They are not process memory measurements.
+The horizontal join index has separate admitted scratch. When there is
+room, CUDA reuses retired input-edge storage for an index of the finished
+contour rings, so successive joins do not repeatedly walk an entire ring
+just to determine its bounds or ownership. These indexes do not change
+the ordered joins or the directed-edge tests used for containment.
+On supported CUDA devices, large streamed bands can dispatch strict
+X-separated parts in cooperative blocks. They keep the common scanbeam
+schedule and the same rounded-crossing order. The dense progress message
+`replay-distributed-parts` identifies that schedule; otherwise the same
+sweep can run in a single block.
+`dense_parallel_bands` is the
+largest wave of independent bands; `dense_band_wall_s` is the elapsed band
+stage time and its individual task timings can overlap. These
+sweeps count and emit from the same finished contours, even when the output
+is larger than the initial estimate. They cannot publish a partial result. `coverage_batches` counts
 emission launches. `policy_tasks` counts clipping jobs, and `policy_contained`
 counts components classified directly by a containing allowance. Strict
 failures get exit 2 and no exact geometry artifact references.
@@ -75,6 +117,19 @@ failures get exit 2 and no exact geometry artifact references.
   can include a rejected request. `peak_live_bytes` is the maximum live
   tracked allocation sum, including CUDA library sort and scan scratch.
   `allocated_total_bytes` sums allocations over the run, not a peak.
+  `largest_allocation_bytes` is the largest individual tracked allocation and
+  `stage_peak_bytes` is peak live memory while each stage was active,
+  including buffers retained from earlier stages. Do not sum these peaks.
+  `inventory_spill_peak_bytes` measures private temporary disk including
+  simultaneous merge runs, not RAM or the final artifacts. Equal bounding
+  boxes and equal vertex counts are not identity proofs: a large ambiguous
+  bucket uses external sorting and full-vertex device verification.
+  `evidence_spill_peak_bytes` includes both inventory and completed
+  coverage/policy/GDS packet spills.
+- On Linux, private CUDA and CPU spill rejects tmpfs, ramfs, and hugetlbfs.
+  Use a writable disk-backed `TMPDIR` if the system temporary directories
+  do not provide one. Final artifacts use the requested output directory;
+  use a disk-backed path there for large reports as well.
 - `rejected_bytes` is a request, not an allocation or RSS measurement.
   Numeric `rejected_stage` values identify input (1), inventory (2), context (3),
   coverage (4), policy (5), fracture (6), and download (7).
@@ -97,6 +152,8 @@ failures get exit 2 and no exact geometry artifact references.
   `exact_fallback.cpu_recovery_worker`. A separate legacy CUDA audit reports its
   worker under `exact_fallback.cpu_oracle_audit_worker`. Per-process peaks are
   not additive; to measure concurrent RAM, sample the process tree.
+  `memory.cpu_comparison_worker` describes the enclosing worker for a normal
+  CPU comparison or fallback. Nested reference calls can share its OS limit.
 - `cleanup_status=0` and `device_memory.live_bytes=0` indicate released
   comparator buffers. `cuda_release_s` reports completion of cleanup;
   a strict failure still records its cleanup status.
@@ -171,12 +228,69 @@ If vertices differ, equivalence must still be proved by exact winding. The
 nonorthogonal check splits rational slabs at segment crossings, without
 resnapping. If equivalence cannot be proved, the audit fails.
 
+## Exact-Rational Coverage
+
+`semantics.coverage_convention` is `exact-rational` in v2. `cuda-exact-rational`
+uses an exact CUDA arrangement for both directions and allowance states.
+`cpu-exact-rational` uses the same mathematical convention without CUDA.
+For a strict device comparison, check `backend.gpu_diff_complete`,
+`exact_verification_complete`, and `exact_fallback.mode`. A resource failure
+never blends rounded and rational coverage, and an independent audit does
+not substitute CPU output for the strict result.
+
+For a grid-rounding witness, compare the square `[0,9] x [0,9]` with the
+triangle `(1,1), (11,2), (1,10)`. The sloping edge crosses `x=9` at
+`y=9/5`. Stock GDSTK at one DBU precision uses `y=2` there. The rational
+partition retains the intersection on the original edge. The independent
+slab test rejects the rounded partition for this example.
+
+- Coverage rows in `diff_vertices.jsonl` use `rings_dbu`. The first ring is
+  the counterclockwise exterior; later rings are clockwise holes. A vertex
+  coordinate is a JSON integer or a reduced signed `numerator/denominator`
+  string, with positive denominator. `bbox_dbu` rounds bounds outward to
+  integers. `points_sha256` hashes the compact ASCII JSON of `rings_dbu`,
+  without spaces or a trailing newline. Rows are expanded, including every
+  occurrence of a translated component.
+- Source inventory rows still use `vertices_dbu`: complete integer source
+  sequences and multiplicities, not coverage outlines or raster pixels.
+- Area fields use `{"twice_dbu2_terms":[["n","d"],...]}`. The first pair
+  has denominator `1`. To recover DBU squared, sum `n/d` and divide by two.
+  Keep the terms exact, including for zero tests. Coverage and allowance
+  partitions may differ from stock GDSTK near off-grid crossings; matching
+  rounded vertices is not an accuracy criterion there.
+- An optional integer `diff.gds` rounds to nearest, ties away from zero.
+  `exact_fallback.diff_gds_preview` identifies it as nonauthoritative and
+  records collapsed rings. Use the JSONL for lossless review.
+- `exact_fallback.cuda_resident.rational` separates exact contacts, deferred
+  edge continuations, topology, downloads, and in-command translated reuse.
+  A reused band requires full normalized input equality at a translation;
+  allowances are evaluated at every site. It is not a cached prior verdict.
+  `gpu_prepared_bands` counts bands decoded from resident raw coordinates on
+  CUDA. `inventory_reference_rows` still count expanded source records; each
+  reference keeps access to an immutable copy of the original vertex bytes.
+  When `pooled_device_peak_bytes` is nonzero, it measures reserved backing
+  pages in the private CUDA allocation pool, included in the device high
+  water. Per-stage allocation counters remain logical allocation counts.
+  When requested and passed, `exact_fallback.independent_cpu_audit` records the
+  separate small-scene check (`rational_cpu_audit_s`).
+
 ## Read Timings
 
 - `native_parse_s`: wall time to prepare both inputs. For strict streaming it
   measures initial hierarchy indexing; transforms and batch delivery appear
   in the CUDA input stage. In other modes, per-input native stage timings
   can overlap; do not add them together.
+- `cuda_complete_evidence_s`: non-overlapping wall time from entering strict
+  input preparation through complete native inventory, coverage, and
+  allowance packets. Includes device setup and transfers; excludes optional
+  independent audit and final report formatting.
+- `rational_coverage_render_s` and `rational_inventory_render_s` measure
+  expanded coverage and source record output after native comparison. Both are
+  included in `markdown_format_s` and in full process wall time.
+- `rational_artifact_publish_s` measures moving completed staged artifacts
+  into place. A filesystem may take longer to replace existing large files
+  than to publish into a fresh output directory. This is also inside
+  `markdown_format_s` and the full process wall time.
 - `gpu_source_record_delta_s`: wall time for record comparison, including
   host packing and transfers. `h2d_upload_s` is already inside it on this
   route; CUDA event times are not process wall time.
@@ -202,6 +316,11 @@ resnapping. If equivalence cannot be proved, the audit fails.
 - `cpu_oracle_audit_s` is separate from GPU work; `cuda_release_s` or
   `metal_release_s` reports device cleanup. Measure CLI wall time externally
   to include startup, JSON report writing, and process teardown.
+- Strict CUDA can serialize completed evidence on the host in bounded
+  batches. Host CPU time and `markdown_format_s` therefore do not establish
+  CPU Boolean work. Use `gpu_diff_complete` and the reported evidence mode
+  to identify a fully device-computed diff, and keep artifact writing in
+  any full-command latency measurement.
 
 ## Review Geometry
 
@@ -231,11 +350,16 @@ grouped by direction, layer, and datatype. Do not treat matching areas alone
 as proof of equal geometry or discard meaningful vertices.
 
 For vertex parity, use the same allowed-region settings in both runs.
-Classification can split coverage into new fragments. The unclassified
-sidecar is the best reference for the underlying directional coverage.
+Classification can split coverage into new fragments. For rational evidence,
+the union of both allowance classes gives the unclassified directional
+coverage.
 
-Exact diff Markdown files are intended for staged LLM review, not linear
-full-file reading. The default read protocol for agents is:
+For a rational v2 report, start with the counts, layers, exact areas and
+backend status in `report.json`. Consult `Filled Coverage` or `Source Polygon
+Inventory` in `exact_diff.md` only for a component or record under review.
+Read the corresponding JSONL record for exact coordinates.
+
+For a legacy v1 report, use the following staged Markdown read protocol:
 
 1. Read only `Comparator Evidence`, `Agent Minimal Read`, `Agent Review Checklist`,
    and `Layer Summary`.

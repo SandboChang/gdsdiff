@@ -77,6 +77,19 @@ def test_auto_backend_reports_no_gpu_fallback_reason(monkeypatch):
     assert selected["fallback_reason"] == "no CUDA or Metal backend runtime is available"
 
 
+def test_hidden_cuda_selects_cpu_without_preparation(monkeypatch):
+    from gdsdiff import cuda_setup, native
+    from gdsdiff.backends import cuda_ctypes
+
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "-1")
+    monkeypatch.setattr(native, "_cuda_ctypes_available", lambda: pytest.fail("looked for a disabled CUDA backend"))
+    monkeypatch.setattr(native, "resolve_nvcc_path", lambda: "/fake/nvcc")
+    monkeypatch.setattr(cuda_setup, "prepare_cuda", lambda: pytest.fail("tried preparing a disabled CUDA backend"))
+    assert not cuda_ctypes.cuda_ctypes_available()
+    selected = api_module._select_backend(CompareConfig("old.gds", "new.gds", backend=Backend.CUDA))
+    assert selected["name"] == "cpu" and not selected["cuda_available"] and selected["nvcc_available"]
+
+
 def test_auto_selected_cuda_is_fast_path_eligible(monkeypatch):
     monkeypatch.setattr(api_module, "discover_native_capabilities", lambda: _capabilities(cuda=True, metal=False))
     config = CompareConfig("old.gds", "new.gds", backend=Backend.AUTO)

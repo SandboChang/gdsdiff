@@ -41,7 +41,7 @@ class DesignHistoryEntry:
                 f"{layer.layer.layer}:{layer.layer.datatype} expected="
                 f"{format_twice_area(layer.expected_twice_area)} unexpected="
                 f"{format_twice_area(layer.unexpected_twice_area)} components="
-                f"{len(layer.components)}"
+                f"{len(layer.expected_components) + len(layer.unexpected_components)}"
             )
         return "\n".join(lines) + "\n"
 

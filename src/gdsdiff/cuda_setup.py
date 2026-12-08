@@ -10,7 +10,7 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Sequence
 
-from .native import nvcc_architecture_flags, resolve_nvcc_path
+from .native import cuda_devices_hidden, nvcc_architecture_flags, resolve_nvcc_path
 from .native_cache import native_cache_dir
 
 
@@ -55,7 +55,8 @@ def inspect_cuda_toolchain() -> CudaToolchainReport:
 
     nvcc = resolve_nvcc_path()
     version = _command_output((nvcc, "--version")) if nvcc else None
-    smi = _command_output(
+    hidden = cuda_devices_hidden()
+    smi = None if hidden else _command_output(
         (
             "nvidia-smi",
             "--query-gpu=name,compute_cap,driver_version",
@@ -72,7 +73,9 @@ def inspect_cuda_toolchain() -> CudaToolchainReport:
     )
     available = nvcc is not None and bool(devices)
     reason = None
-    if nvcc is None:
+    if hidden:
+        reason = "no CUDA devices are visible"
+    elif nvcc is None:
         reason = "nvcc was not found in PATH, CUDA_HOME, /usr/local/cuda, or /opt/cuda"
     elif not devices:
         reason = "no NVIDIA GPU/driver was visible through nvidia-smi"

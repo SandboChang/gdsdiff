@@ -53,7 +53,9 @@ python -m gdsdiff before.gds after.gds \
 ```
 
 `--require-gpu-diff` computes coverage (including holes), source-polygon
-inventory, and allowance clipping on CUDA. Input preparation and report writing
+inventory, and allowance clipping on CUDA using exact rational coverage.
+Use `--coverage-convention legacy-rounded` to reproduce the old grid-rounded
+representation. Input preparation and report writing
 stay on the host. A completed GPU diff sets `backend.gpu_diff_complete` to `true`
 in `report.json`. If CUDA cannot complete the comparison, the command exits `2`
 instead of falling back to a CPU diff.

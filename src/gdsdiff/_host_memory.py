@@ -112,17 +112,25 @@ def _windows_commit_limit(cap: int) -> None:
         kernel.CloseHandle(job)
 
 
+def _linux_status_bytes(field: bytes) -> int | None:
+    try:
+        with Path("/proc/self/status").open("rb") as status:
+            for line in status:
+                if line.startswith(field):
+                    return int(line.split()[1]) * 1024
+    except (OSError, ValueError):
+        pass
+    return None
+
+
+def peak_address_space_bytes() -> int | None:
+    return _linux_status_bytes(b"VmPeak:") if sys.platform == "linux" else None
+
+
 def peak_rss_bytes() -> int | None:
     if sys.platform == "linux":
         # getrusage can include a launcher's pre-exec high-water mark.
-        try:
-            with Path("/proc/self/status").open("rb") as status:
-                for line in status:
-                    if line.startswith(b"VmHWM:"):
-                        return int(line.split()[1]) * 1024
-        except (OSError, ValueError):
-            pass
-        return None
+        return _linux_status_bytes(b"VmHWM:")
     if sys.platform != "win32":
         from resource import RUSAGE_SELF, getrusage
 
@@ -190,7 +198,11 @@ def _limit_process(cap: int) -> int | None:
     import mmap
     import resource
 
-    limit = _darwin_address_limit(cap, resource) if sys.platform == "darwin" else cap
+    if sys.platform == "darwin":
+        limit = _darwin_address_limit(cap, resource)
+    else:
+        current = resource.getrlimit(resource.RLIMIT_AS)
+        limit = min((cap, *(n for n in current if n != resource.RLIM_INFINITY)))
     resource.setrlimit(resource.RLIMIT_AS, (limit, limit))
     if resource.getrlimit(resource.RLIMIT_AS) != (limit, limit):
         raise OSError("could not set the worker address-space limit")
@@ -211,6 +223,12 @@ if __name__ == "__main__":
     except (AttributeError, OSError, ValueError) as exc:
         print(exc, file=sys.stderr)
         sys.exit(71)
+    if sys.argv[2] == "--exec":
+        try:
+            os.execvpe(sys.argv[3], sys.argv[3:], os.environ)
+        except OSError as exc:
+            print(exc, file=sys.stderr)
+            sys.exit(71)
     from gdsdiff._recovery_worker import _serve
 
     _serve(address_limit, *sys.argv[2:])
