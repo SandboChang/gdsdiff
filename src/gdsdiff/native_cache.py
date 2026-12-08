@@ -22,7 +22,7 @@ _COMPILER_SLOT = Lock()
 
 
 def run_native_compiler(command, *, env=None) -> subprocess.CompletedProcess[str]:
-    """Limit cold toolchain processes before exec, separately from geometry work."""
+    """Run cold toolchain preparation separately from geometry work."""
     from ._host_memory import available_host_bytes
 
     with _COMPILER_SLOT:
@@ -30,13 +30,18 @@ def run_native_compiler(command, *, env=None) -> subprocess.CompletedProcess[str
         limit = min(4 << 30, free - free // 8)
         if not limit:
             return subprocess.CompletedProcess(command, 71, "", "no host allowance for cold backend preparation")
-        print(f"gdsdiff: preparing uncached native backend with {Path(command[0]).name} "
-              f"(compiler process limit {limit} bytes); this is a build, not a geometry sweep",
+        # Darwin measures a worker's address-space allowance relative to
+        # its loaded image. That limit cannot be carried across exec into
+        # an unrelated clang/dyld image with different VM reservations.
+        guarded = sys.platform in {"linux", "win32"}
+        detail = f" (compiler process limit {limit} bytes)" if guarded else ""
+        print(f"gdsdiff: preparing uncached native backend with {Path(command[0]).name}{detail}; "
+              "this is a build, not a geometry sweep",
               file=sys.stderr, flush=True)
         bootstrap = Path(__file__).with_name("_host_memory.py")
+        argv = [sys.executable, "-B", str(bootstrap), str(limit), "--exec", *command] if guarded else command
         with TemporaryFile() as log:
-            job = subprocess.run([sys.executable, "-B", str(bootstrap), str(limit), "--exec", *command],
-                                 check=False, stdout=log, stderr=log, env=env)
+            job = subprocess.run(argv, check=False, stdout=log, stderr=log, env=env)
             log.seek(max(0, log.tell() - 4096))
             return subprocess.CompletedProcess(command, job.returncode, "", log.read().decode(errors="replace"))
 

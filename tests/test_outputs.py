@@ -29,6 +29,16 @@ from gdsdiff.geometry import LayerTable, PolygonBuffer, polygon_bbox, polygon_tw
 from gdsdiff.report import build_layer_reports
 
 
+def test_positioned_spill_read_preserves_the_shared_cursor(tmp_path):
+    from gdsdiff._temp_storage import _read_spill_at_with_seek
+
+    with (tmp_path / "packet").open("w+b", buffering=0) as source:
+        source.write(b"0123456789")
+        source.seek(7)
+        assert _read_spill_at_with_seek(source.fileno(), 4, 1) == b"1234"
+        assert source.read() == b"789"
+
+
 def test_vertex_json_streams_one_contour_in_bounded_chunks_and_keeps_original_bytes():
     import hashlib
     from io import StringIO

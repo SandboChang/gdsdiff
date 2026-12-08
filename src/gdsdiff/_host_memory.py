@@ -225,6 +225,12 @@ if __name__ == "__main__":
         sys.exit(71)
     if sys.argv[2] == "--exec":
         try:
+            if sys.platform == "win32":
+                # Keep the job member alive while its compiler child runs.
+                # Windows exec emulation does not replace the current process.
+                import subprocess
+
+                sys.exit(subprocess.call(sys.argv[3:]))
             os.execvpe(sys.argv[3], sys.argv[3:], os.environ)
         except OSError as exc:
             print(exc, file=sys.stderr)

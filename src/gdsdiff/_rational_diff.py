@@ -11,7 +11,7 @@ from struct import Struct
 from tempfile import TemporaryDirectory
 from time import perf_counter
 
-from ._temp_storage import disk_temp_directory
+from ._temp_storage import disk_temp_directory, read_spill_at
 from .api import CompareRunResult, _GpuComparisonUnavailable, _validate_native_comparison_grid
 from .backends.cuda_exact import (
     CudaExactDiffError, CudaInputNeedsGdstk, RationalRenderPaths, run_cuda_file_diff,
@@ -35,7 +35,7 @@ _FRACTION_VERTEX = Struct("=IIQQQ")
 
 
 def _read_at(fd, n, offset):
-    data = os.pread(fd, n, offset)
+    data = read_spill_at(fd, n, offset)
     if len(data) != n:
         raise ValueError("incomplete rational evidence packet")
     return data

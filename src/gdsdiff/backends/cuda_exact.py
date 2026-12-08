@@ -16,7 +16,7 @@ from typing import TYPE_CHECKING
 import numpy as np
 
 from .._host_memory import available_host_bytes
-from .._temp_storage import disk_temp_directory
+from .._temp_storage import disk_temp_directory, read_spill_at
 from ..native import cuda_devices_hidden
 from ..native_cache import content_addressed_library_path, ensure_cached_native_library, run_native_compiler
 from .cuda_ctypes import CudaCtypesUnavailable, _cuda_build_key, _source_path
@@ -280,7 +280,7 @@ class _SpilledPoints(Sequence):
         return self.count
 
     def _read(self, first, count):
-        data = os.pread(self.fd, 16 * count, self.offset + 16 * first)
+        data = read_spill_at(self.fd, 16 * count, self.offset + 16 * first)
         if len(data) != 16 * count:
             raise ValueError("truncated geometry spill vertices")
         return data
@@ -362,7 +362,7 @@ class _GeometrySpill:
         size = C.sizeof(_Row)
         for _ in range(count):
             if not cached_at <= at <= cached_at + len(cache) - size:
-                cache = os.pread(self.fd, 256 << 10, at)
+                cache = read_spill_at(self.fd, 256 << 10, at)
                 cached_at = at
             if len(cache) < at - cached_at + size:
                 raise ValueError("truncated geometry spill header")

@@ -15,7 +15,7 @@ import numpy as np
 
 from ._cpu_reference import _run_file_cpu_reference, _same_ordered_records
 from ._recovery_worker import RecoveryResourceError
-from ._temp_storage import TempStorageError, disk_temp_directory
+from ._temp_storage import TempStorageError, disk_temp_directory, read_spill_at
 from .backends.cpu_streamed import _library, _sweep_layer, _write_inventory
 from .backends.cuda_exact import ResidentEvidence, _Box, _GeometrySpill, _ResidentResult, _Row
 from .exact_diff_markdown import _canonical_inventory_points
@@ -251,7 +251,7 @@ def _finish_coverage(path, packet, raw_output, policy_output, allowed, layer, di
 
         def read_points(header, offset):
             row = _Row.from_buffer_copy(header)
-            raw = os.pread(source.fileno(), 16 * row.vertex_count, offset)
+            raw = read_spill_at(source.fileno(), 16 * row.vertex_count, offset)
             if len(raw) != 16 * row.vertex_count:
                 raise ValueError("truncated CPU coverage packet")
             return row, raw

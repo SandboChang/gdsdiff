@@ -321,16 +321,18 @@ def test_windows_console_leaves_native_stderr_alone(monkeypatch, capfd):
     assert NATIVE_MESSAGE.decode() in capfd.readouterr().err
 
 
-def test_exact_worker_failure_diagnostics_reach_parent(tmp_path, monkeypatch, capfd):
+def test_exact_worker_failure_diagnostics_reach_parent(tmp_path, capfd):
     if fork_context() is None:
         pytest.skip("forked geometry workers are unavailable")
     other = LayerSpec(8, 0)
     inputs = _write_pair(tmp_path / "inputs", UNRECOVERABLE, layers=(LAYER, other))
-    monkeypatch.setattr(exact_oracle, "_resolve_worker_count", lambda *_: 2)
-
-    result = compare_gds_files(CompareConfig(*inputs, backend="cpu"), exact=True)
-    assert result.exit_code == 2
-    diagnostics = result.report.exact_fallback["gdstk_boolean_diagnostics"]
+    buffers = (extract_gds_polygons(path).buffer for path in inputs)
+    # The public CPU route isolates the caller and deliberately never forks
+    # again. Exercise the parallel oracle where fork is still enabled.
+    with _collect_boolean_diagnostics() as attempts:
+        with pytest.raises(_BooleanEvidenceError):
+            exact_oracle.run_full_exact_oracle(*buffers, workers=2)
+    diagnostics = attempts.attach({})["gdstk_boolean_diagnostics"]
     assert {(row["layer"], row["datatype"], row["outcome"]) for row in diagnostics} == {
         (LAYER.layer, LAYER.datatype, "failed"), (other.layer, other.datatype, "failed"),
     }

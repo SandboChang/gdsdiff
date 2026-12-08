@@ -220,8 +220,10 @@ driver costs, private temporary disk, host RSS and device allocations are
 different quantities. Large native jobs emit progress on stderr before the
 final report; it is not a comparison verdict.
 An uncached native accelerator can also need a one-time compiler run. It is
-announced separately and compiler processes inherit an OS memory limit of at
-most 4 GiB. Prepare strict CUDA once with `python -m gdsdiff.cuda_setup --exact-diff` before
+announced separately. Linux and Windows cap cold compiler processes at up to
+4 GiB. The macOS CPU worker's relative address-space limit cannot be applied
+to a new compiler image; ordinary CPU geometry remains bounded. Prepare strict
+CUDA once with `python -m gdsdiff.cuda_setup --exact-diff` before
 measuring a fresh CLI's comparison-only RSS and runtime.
 An empty `CUDA_VISIBLE_DEVICES` or `CUDA_VISIBLE_DEVICES=-1` prevents
 CUDA preparation and automatic dispatch to an already cached CUDA backend.

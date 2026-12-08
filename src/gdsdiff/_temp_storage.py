@@ -5,10 +5,27 @@ import ctypes as C
 import os
 import sys
 from tempfile import gettempdir
+from threading import Lock
 
 
 class TempStorageError(OSError):
     pass
+
+
+_SPILL_SEEK_LOCK = Lock()
+
+
+def _read_spill_at_with_seek(fd: int, size: int, offset: int) -> bytes:
+    with _SPILL_SEEK_LOCK:
+        previous = os.lseek(fd, 0, os.SEEK_CUR)
+        try:
+            os.lseek(fd, offset, os.SEEK_SET)
+            return os.read(fd, size)
+        finally:
+            os.lseek(fd, previous, os.SEEK_SET)
+
+
+read_spill_at = getattr(os, "pread", _read_spill_at_with_seek)
 
 
 def _linux_disk_directory(path: str) -> bool:

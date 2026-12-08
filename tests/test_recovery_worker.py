@@ -76,7 +76,8 @@ def test_recovery_refuses_if_no_disk_temp_is_available(monkeypatch):
         run_cpu_recovery(os.getpid, limit=256 << 20)
 
 
-def test_cold_toolchain_is_limited_before_exec_and_its_log_is_bounded(monkeypatch):
+@pytest.mark.skipif(sys.platform not in {"linux", "win32"}, reason="hard limits for external compiler images")
+def test_cold_toolchain_is_limited_before_exec(monkeypatch):
     from gdsdiff import _host_memory
     from gdsdiff.native_cache import run_native_compiler
 
@@ -84,6 +85,14 @@ def test_cold_toolchain_is_limited_before_exec_and_its_log_is_bounded(monkeypatc
     result = run_native_compiler([sys.executable, "-c", "print('x'*8192,flush=True); bytearray(320<<20)"])
     assert result.returncode != 0
     assert "MemoryError" in result.stderr and len(result.stderr) <= 4096
+
+
+def test_cold_toolchain_log_keeps_only_the_tail():
+    from gdsdiff.native_cache import run_native_compiler
+
+    result = run_native_compiler([sys.executable, "-c", "print('x'*8192); print('at the end')"])
+    assert result.returncode == 0
+    assert len(result.stderr) <= 4096 and result.stderr.splitlines()[-1] == "at the end"
 
 
 @pytest.mark.parametrize("fallback", (False, True))
