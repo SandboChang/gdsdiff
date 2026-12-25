@@ -31,8 +31,8 @@
   command examples in [the user guide](../docs/gdsdiff.md) use module entrypoints;
   substitute the matching repo-local interpreter above.
 - For a GPU-required comparison, pass `--backend cuda --require-gpu` (or
-  the requested Metal backend). Use `--output-dir` to collect the standard
-  evidence. Check `status`, exactness, `backend.gpu_work_performed`,
+  the requested Metal backend). Use `--json-report report.json` for a
+  summary; see below for detailed review. Check `status`, exactness, `backend.gpu_work_performed`,
   `backend.gpu_requirement_met`, and `exact_fallback.failures`. If the GPU
   attempt fails, report it even when the exact CPU evidence is usable.
 - The normal CPU path is also the fallback on non-strict GPU resource failure.
@@ -143,11 +143,15 @@
 
 ## Exact-Diff Artifacts
 
-- Default exact-diff artifacts are a compact Markdown report plus a full-vertex
-  `*_diff_vertices.jsonl` sidecar.
-- The Markdown should stay small enough for staged LLM review and include
-  sidecar ids, hashes, bbox, area, and short previews.
-- The sidecar is the lossless source for full changed vertices.
+- For strict CUDA exact-rational review, use [`--stream-vertices`](../docs/gdsdiff.md#stream-vertices)
+  with `--json-report` and a fresh destination. Consume every row in one
+  pass, without logging stdout or capturing it in memory. Check both row
+  counts, the final report and process status before accepting any evidence.
+  A failed consumer or incomplete stream cannot pass review. A summary
+  alone cannot prove individual changes or supply missing inventory.
+- Use `--output-dir` only for explicit full exports, verification requiring
+  saved coordinates, legacy consumers and full-artifact benchmarks.
+  `exact_diff.md` and `diff_vertices.jsonl` may each be very large.
 - When checking CPU/GPU parity, compare all direction-, layer-, and
   datatype-specific filled boundaries and source inventory multiplicities,
   not just areas. An exact loop may start at a different vertex or run in
@@ -156,11 +160,15 @@
   vertex list. Do not assume equal hashes prove comparison correctness.
 - Geometry validation that needs an output diff Markdown file should generate it
   through `gdsdiff`.
-- Treat generated diff Markdown and JSONL sidecars as temporary review
-  artifacts: read the staged sections needed for the decision, record only the
-  relevant facts in durable notes/history, then discard the generated artifacts.
-- If such artifacts were created inside the repository, discard them by moving
-  them into a timestamped `.dump/` folder after recording the relevant facts.
+- Keep compact results including input locations and hashes, exact command,
+  revision, backend, findings and replay instructions. Retain optional
+  artifacts (of any type) or a run bundle of 10 MiB or more only after
+  explicit approval. Never copy full successful runs to `.dump/`.
+- Use fresh, private, disk-backed scratch under `.tmp/`. Release only
+  files owned by this run after all verification and summary capture
+  succeed. Preserve failures, unresolved investigations, user inputs and
+  requested products. Existing files need inventory, recovery proof and
+  separate permission for cleanup; never sweep by size or age.
 
 ## How To Read Exact-Diff Markdown
 
@@ -223,3 +231,52 @@
   a native allocation ledger cannot explain all host RSS.
 - Keep independent audit time and one-time backend preparation out of
   steady-state performance claims unless intentionally measuring them.
+
+### Full-artifact qualification in private scratch
+
+Use this example from the checkout root with the repo-local Python and
+clean source. It runs a full-export self-consistency benchmark on two
+local inputs; `--stream-vertices` would change the measured workload.
+For an independent reference or further audits, complete them before
+releasing scratch. An exception leaves the run directory intact.
+
+```python
+from hashlib import sha256
+import json
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+from tempfile import mkdtemp
+
+def digest(path):
+    h = sha256()
+    with path.open("rb") as source:
+        for block in iter(lambda: source.read(1 << 20), b""):
+            h.update(block)
+    return h.hexdigest()
+
+inputs = [Path("before.gds"), Path("after.gds")]
+revision = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+pins = {str(p): digest(p) for p in inputs}
+Path(".tmp").mkdir(exist_ok=True)
+scratch = Path(mkdtemp(dir=".tmp", prefix="qualify-"))
+print("Scratch:", scratch)
+case = scratch / "case.json"
+case.write_text(json.dumps([*pins, "--backend", "cuda", "--require-gpu-diff",
+                            "--output-dir", "replaced-by-qualifier"]))
+subprocess.run([sys.executable, "benchmarks/gdsdiff/qualify_cuda_memory.py",
+                str(case), "--output", str(scratch)], check=True)
+if pins != {str(p): digest(p) for p in inputs}:
+    raise RuntimeError("input changed")
+record = json.loads((scratch / "qualification.json").read_text())
+record.update(revision=revision, input_sha256=pins,
+              report=json.loads((scratch / "candidate/report.json").read_text()))
+summary = json.dumps(record, indent=2).encode()
+if len(summary) >= 10 * 1024**2:
+    raise RuntimeError("ask before retaining this bundle")
+Path("results").mkdir(exist_ok=True)
+with (Path("results") / (scratch.name + ".json")).open("xb") as out:
+    out.write(summary)
+shutil.rmtree(scratch)
+```

@@ -1,9 +1,10 @@
 from __future__ import annotations
 
 import json
+import runpy
+import shutil
 import subprocess
 import sys
-from importlib.metadata import version
 
 from gdsdiff import __version__, backend_diagnostics
 
@@ -37,5 +38,18 @@ def test_diagnostics_module_prints_json():
     assert json.loads(completed.stdout)["capabilities"]["cpu_available"] is True
 
 
-def test_report_version_matches_installed_distribution():
-    assert __version__ == version("gdsdiff")
+def test_imported_code_owns_report_version(tmp_path, monkeypatch):
+    from gdsdiff import _version
+    from gdsdiff.report import TOOL_VERSION
+
+    assert TOOL_VERSION == __version__
+    local = tmp_path / "src" / "gdsdiff" / "_version.py"
+    local.parent.mkdir(parents=True)
+    shutil.copyfile(_version.__file__, local)
+    for root, version in ((tmp_path, "0.1.0"), (tmp_path / "src", "9.9.9")):
+        metadata = root / f"gdsdiff-{version}.dist-info" / "METADATA"
+        metadata.parent.mkdir()
+        metadata.write_text(f"Name: gdsdiff\nVersion: {version}\n")
+        monkeypatch.syspath_prepend(str(root))
+        actual = runpy.run_path(str(local))["__version__"]
+        assert actual == (__version__ if root == tmp_path else version)

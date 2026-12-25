@@ -4,21 +4,20 @@ import json
 import os
 import subprocess
 import sys
-from importlib.metadata import version
 
 import gdstk
 import pytest
 
-from gdsdiff import inventory_gds
+from gdsdiff import __version__, inventory_gds
 from gdsdiff.native import discover_native_capabilities
 
 
-def test_cli_version_matches_distribution():
+def test_cli_version_matches_imported_package():
     completed = subprocess.run(
         [sys.executable, "-m", "gdsdiff", "--version"], check=False, text=True, capture_output=True
     )
     assert completed.returncode == 0
-    assert completed.stdout.strip() == f"gdsdiff {version('gdsdiff')}"
+    assert completed.stdout.strip() == f"gdsdiff {__version__}"
 
 
 @pytest.mark.parametrize(

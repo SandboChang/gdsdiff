@@ -56,6 +56,11 @@ def build_parser(
     parser.add_argument("--allow-region", action="append", default=[], metavar="L:D,DIRECTION,X0,Y0,X1,Y1[,HALO]")
     parser.add_argument("--allow-whole-layer", action="append", default=[], metavar="L:D,DIRECTION")
     parser.add_argument("--json-report", type=Path)
+    parser.add_argument(
+        "--stream-vertices", action="store_true",
+        help="Pipe exact-rational CUDA coverage and inventory JSONL to stdout instead of saving detailed "
+             "files. Requires --require-gpu-diff and --json-report on Linux; implies --quiet.",
+    )
     parser.add_argument("--diff-gds", type=Path)
     parser.add_argument("--markdown", type=Path)
     parser.add_argument("--exact-diff-markdown", type=Path)
@@ -163,6 +168,8 @@ def _main(
 
     parser = build_parser(prog=prog, description=description, default_backend=default_backend)
     args = parser.parse_args(argv)
+    if args.stream_vertices:
+        args.quiet = True
     try:
         _validate_input_paths(args.old_gds, args.new_gds)
     except ValueError as exc:
@@ -171,6 +178,7 @@ def _main(
         print(f"{prog}: {exc}", file=sys.stderr)
         return 2
     try:
+        vertex_stream = _vertex_stream(args) if args.stream_vertices else None
         json_report_path, diff_gds_path, markdown_path, exact_diff_markdown_path = _resolve_artifact_paths(args)
         if args.require_gpu_diff and args.force_geometry_prefilter:
             raise ValueError("--require-gpu-diff cannot use --force-geometry-prefilter")
@@ -222,6 +230,7 @@ def _main(
                 exact_component_backend=args.exact_component_backend,
                 command=(prog, *argv),
                 _cli_report_only=True,
+                _cli_vertex_stream=vertex_stream,
             )
     except Exception as exc:
         print(f"{prog}: {exc}", file=sys.stderr)
@@ -394,6 +403,22 @@ def _main_find_template(argv: list[str], *, prog: str) -> int:
         print(f"match_count={summary['match_count']}")
         print(f"difference_count={summary['difference_count']}")
     return 0
+
+
+def _vertex_stream(args: argparse.Namespace) -> Path:
+    if not args.require_gpu_diff or args.coverage_convention == CoverageConvention.LEGACY_ROUNDED.value:
+        raise ValueError("--stream-vertices requires --require-gpu-diff with exact-rational coverage")
+    if not args.json_report or any((args.output_dir, args.exact_diff_markdown, args.markdown, args.diff_gds)):
+        raise ValueError("--stream-vertices requires --json-report as the only artifact destination")
+    if args.json_report.exists() and (not args.json_report.is_file() or
+                                      any(args.json_report.samefile(p) for p in (args.old_gds, args.new_gds))):
+        raise ValueError("--json-report must be a regular output file separate from the GDS inputs")
+    # The native writers open the same pipe successively. fd 1 stays open
+    # across both phases so the reader receives just one EOF.
+    output = Path("/proc/self/fd/1")
+    if sys.platform != "linux" or not output.is_fifo():
+        raise ValueError("--stream-vertices requires a pipe on stdout under Linux or WSL")
+    return output
 
 
 def _resolve_artifact_paths(args: argparse.Namespace) -> tuple[Path | None, Path | None, Path | None, Path | None]:

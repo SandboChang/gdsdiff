@@ -8,7 +8,7 @@ whether those differences are intended.
 
 ```bash
 python -m gdsdiff inspect before.gds
-python -m gdsdiff before.gds after.gds --top TOP --layers all --output-dir comparison
+python -m gdsdiff before.gds after.gds --top TOP --layers all --json-report report.json
 ```
 
 Use `--old-top OLD --new-top NEW` if the top cell names differ, or
@@ -16,11 +16,58 @@ Use `--old-top OLD --new-top NEW` if the top cell names differ, or
 intended selection is unambiguous. From a checkout use the repo-local
 interpreter described in [AGENTS.md](../AGENTS.md).
 
-The command writes the standard artifact set:
+The command writes a JSON report, not a per-component ledger. Request
+`--output-dir comparison` instead for the full artifact set:
 
 - `report.json`: machine-readable status, timings, backend details, and artifact paths.
-- `exact_diff.md`: compact LLM-readable factual diff report.
+- `exact_diff.md`: detailed comparison tables.
 - `diff_vertices.jsonl`: full vertices for every changed record referenced by Markdown.
+
+## Stream Vertices
+
+When a review needs every changed record but not a permanent export, pair
+`--stream-vertices` with `--require-gpu-diff` and `--json-report` on Linux
+or WSL. The backend must be CUDA or auto with exact-rational coverage.
+Stdout must be a pipe, not a terminal or file. It contains only the
+[v2 JSONL records](gdsdiff_report.md#exact-rational-coverage); diagnostics
+go to stderr. Do not combine this option with `--output-dir`, either
+Markdown flag, or `--diff-gds`.
+
+For example, count both record types while reading one row at a time:
+
+```python
+from collections import Counter
+import json
+from pathlib import Path
+import subprocess
+import sys
+
+report = Path("run/report.json")
+report.parent.mkdir()  # fresh destination
+cmd = [sys.executable, "-m", "gdsdiff", "before.gds", "after.gds",
+       "--backend", "cuda", "--require-gpu-diff", "--stream-vertices",
+       "--json-report", str(report)]
+counts = Counter()
+with subprocess.Popen(cmd, stdout=subprocess.PIPE) as child:
+    for line in child.stdout:
+        record = json.loads(line)
+        counts[record["kind"]] += 1
+        # Apply project-specific checks to this record here.
+    status = child.wait()
+if status not in (0, 1):
+    raise RuntimeError("comparison failed")
+result = json.loads(report.read_text())
+if (not result["exact_verification_complete"] or not result["backend"]["gpu_diff_complete"]
+        or counts != Counter(coverage_component=result["coverage_component_count"],
+                             source_polygon_inventory=result["inventory_delta_count"])):
+    raise RuntimeError("incomplete evidence")
+```
+
+Treat rows as provisional until the consumer succeeds and the final report,
+counts and exit status agree. Even an identical comparison needs a successful
+report; empty stdout alone proves nothing. A broken pipe is a failed comparison.
+Counts check delivery, not geometry. Avoid `capture_output=True` or collecting
+rows in a list on dense jobs. CUDA can still need private disk-backed scratch.
 
 ## Backend Selection
 
@@ -40,8 +87,8 @@ By default, `gdsdiff` uses `--backend auto`.
   reported separately from CPU-only fallback.
 
 ```bash
-python -m gdsdiff before.gds after.gds --backend cuda --require-gpu --output-dir cuda_diff
-python -m gdsdiff before.gds after.gds --backend cpu --evidence-engine gdstk-oracle --output-dir cpu_diff
+python -m gdsdiff before.gds after.gds --backend cuda --require-gpu --json-report cuda.json
+python -m gdsdiff before.gds after.gds --backend cpu --evidence-engine gdstk-oracle --json-report cpu.json
 ```
 
 The first command requires actual device work. The second is an independent
@@ -56,7 +103,7 @@ coverage with `--require-gpu-diff` and keeps the existing convention on all
 other paths. Use `legacy-rounded` to reproduce archived strict CUDA reports.
 
 ```bash
-python -m gdsdiff before.gds after.gds --backend cuda --require-gpu-diff --output-dir rational_diff
+python -m gdsdiff before.gds after.gds --backend cuda --require-gpu-diff --json-report rational.json
 ```
 
 `exact-rational` computes both directions of filled coverage and their
@@ -72,7 +119,7 @@ verdict. `--backend cpu --coverage-convention exact-rational` selects the
 compiler-free exact CPU implementation. Non-strict CUDA may fall back to
 that same bounded implementation.
 
-Both conventions write the standard expanded artifact set. Rational
+With `--output-dir`, both conventions write the expanded artifact set. Rational
 coverage uses [v2 reports and sidecars](gdsdiff_report.md#exact-rational-coverage);
 source inventory still preserves normalized source vertices and counts.
 Use a fresh disk-backed output directory for repeated dense comparisons.
@@ -128,7 +175,7 @@ the device:
 
 ```bash
 python -m gdsdiff.cuda_setup --exact-diff
-python -m gdsdiff before.gds after.gds --backend cuda --require-gpu-diff --output-dir cuda_exact
+python -m gdsdiff before.gds after.gds --backend cuda --require-gpu-diff --json-report cuda_exact.json
 ```
 
 `--require-gpu-diff` accepts `--backend cuda` or `auto` (CUDA only). The Python
@@ -364,7 +411,8 @@ the policy-aware CPU oracle can return 0 for allowed-only changes.
 
 ## Review Protocol
 
-For rational v2, start with `report.json`. Use `Filled Coverage` or `Source
+For rational v2, check the [streamed records](#stream-vertices) against
+`report.json`. For a full export, use `Filled Coverage` or `Source
 Polygon Inventory` in `exact_diff.md` for the specific changes under review,
 then look up their exact coordinates in `diff_vertices.jsonl`.
 

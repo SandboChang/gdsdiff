@@ -240,7 +240,7 @@ def _workspace(exact, resources):
     return render.summary, render
 
 
-def _render(packet, *, exact, markdown, diff_gds, config, report_only, audit, timings, facts, render):
+def _render(packet, *, exact, markdown, diff_gds, config, report_only, audit, timings, facts, render, vertex_stream):
     evidence = packet.evidence
     host = evidence.stats["host_memory"]
     room = host["limit_bytes"]-host["live_bytes"]
@@ -259,7 +259,7 @@ def _render(packet, *, exact, markdown, diff_gds, config, report_only, audit, ti
             return Path(staging.enter_context(TemporaryDirectory(prefix=".gdsdiff-rational-",dir=parent)))
 
         publish = []
-        md, side = (render.markdown,render.sidecar) if render else (None,None)
+        md, side = (render.markdown,render.sidecar) if render else (None,vertex_stream)
         started = perf_counter()
         peak = packet.render_rational(facts,side,md,room//2 if make_data else room)
         timings["rational_coverage_render_s"] = perf_counter()-started
@@ -271,20 +271,24 @@ def _render(packet, *, exact, markdown, diff_gds, config, report_only, audit, ti
             started = perf_counter()
             _audit(config,packet,components)
             timings["rational_cpu_audit_s"] = perf_counter()-started
-        if exact:
+        if side is not None:
             started = perf_counter()
-            with md.open("a", encoding="utf-8") as out:
-                out.write("\n## Source Polygon Inventory\n\n")
-                out.write(f"Changed records: {evidence.changed_count}.\n")
+            if md is not None:
+                with md.open("a", encoding="utf-8") as out:
+                    out.write("\n## Source Polygon Inventory\n\n")
+                    out.write(f"Changed records: {evidence.changed_count}.\n")
             if evidence.changed_count:
                 concurrency = 2 if host["limit_bytes"] <= 512 << 20 else 8
                 workers = min(concurrency, max(1, (room- (4<<20))//(24<<20)))
-                evidence.write_inventory(md,side,4,concurrency=workers,direct_ids=True,
+                # Unlike the coverage writer, the packed inventory writer
+                # requires a Markdown sink even for a JSON-only pipe.
+                evidence.write_inventory(md or Path(os.devnull),side,4,concurrency=workers,direct_ids=True,
                                          rational_snapshots=packet.rational_snapshots)
-            side_path = _default_vertex_sidecar_path(exact)
-            publish.extend(((side,side_path),(md,exact)))
-            products.sidecar = str(side_path)
-            products.paths["exact_diff_markdown"] = str(exact)
+            if exact is not None:
+                side_path = _default_vertex_sidecar_path(exact)
+                publish.extend(((side,side_path),(md,exact)))
+                products.sidecar = str(side_path)
+                products.paths["exact_diff_markdown"] = str(exact)
             timings["rational_inventory_render_s"] = perf_counter()-started
         if diff_gds is not None:
             output = Path(diff_gds)
@@ -352,7 +356,7 @@ def _cuda_input(config):
 
 
 def compare_rational(config, *, exact_diff_markdown_path, markdown_path, diff_gds_path, audit_cpu_oracle,
-                     report_only, command, start):
+                     report_only, command, start, vertex_stream=None):
     if config.backend == Backend.CPU:
         from ._rational_cpu import compare_rational_cpu
 
@@ -387,7 +391,7 @@ def compare_rational(config, *, exact_diff_markdown_path, markdown_path, diff_gd
             fmt = perf_counter()
             rows, components, products = _render(packet,exact=exact_path,markdown=markdown_path,
                 diff_gds=diff_gds_path,config=config,report_only=report_only,audit=audit_cpu_oracle,timings=timings,
-                facts=facts,render=render)
+                facts=facts,render=render,vertex_stream=vertex_stream)
             timings["markdown_format_s"] = perf_counter()-fmt
             exact, policy = _results(components,packet.evidence.layers)
             layer_reports, unexpected = _reports(packet,rows)

@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.6.0
+
+- Add `--stream-vertices` for strict exact-rational CUDA comparisons on
+  Linux and WSL. Pipe the same lossless v2 records to a reviewer and keep
+  `--json-report` without generating expanded evidence files. Existing
+  `--output-dir` exports, report formats and exit codes are unchanged.
+- Report the imported source version when running a checkout, not the
+  version of an unrelated wheel or an outdated editable installation.
+
 ## 0.5.0
 
 - Make exact-rational geometry the default for `--require-gpu-diff`. CUDA

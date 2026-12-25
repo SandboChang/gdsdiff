@@ -27,8 +27,10 @@ behavior. Keep these docs and the agent workflow current when behavior changes.
 - Treat report schemas, CLI behavior, and root exports as public contracts.
 - Do not commit generated GDS, build products, native binaries, caches, or
   benchmark results.
-- Use `.tmp/` for disposable local work and ignored `results/` for retained
-  local qualification evidence.
+- Use private disk-backed `.tmp/` for disposable work and ignored `results/`
+  for compact qualification evidence. Ask before retaining optional files
+  or a run bundle of 10 MiB or more. See `agents/gdsdiff.md` for streaming,
+  full-export benchmarks, scratch ownership and failure retention.
 - Run `python -m pytest` plus distribution build/inspection for packaging work.
 - For performance-sensitive changes, compare exact semantics first, then use a
   warm-up and at least seven measured runs.

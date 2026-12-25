@@ -18,11 +18,13 @@ python -m pip install gdsdiff
 ## Command line
 
 ```bash
-python -m gdsdiff before.gds after.gds --output-dir comparison
+python -m gdsdiff before.gds after.gds --json-report report.json
 ```
 
-`--output-dir` writes `report.json`, `exact_diff.md`, and the lossless
-`diff_vertices.jsonl` sidecar. Coverage and source-polygon inventory are
+`--json-report` saves the verdict without detailed files. When you need
+every coordinate, `--output-dir comparison` writes `report.json`,
+`exact_diff.md`, and the lossless `diff_vertices.jsonl` sidecar. The latter
+two can be several GiB. Coverage and source-polygon inventory are
 separate, so a split or merge can be reported even if coverage is unchanged.
 The default neutral comparison returns `0` for identical evidence, `1` for
 differences to review, and `2` when the requested comparison cannot be verified.
@@ -49,7 +51,7 @@ Prepare the CUDA backend once, then run an exact GPU diff:
 ```bash
 python -m gdsdiff.cuda_setup --exact-diff
 python -m gdsdiff before.gds after.gds \
-  --backend cuda --require-gpu-diff --output-dir cuda_diff
+  --backend cuda --require-gpu-diff --json-report report.json
 ```
 
 `--require-gpu-diff` computes coverage (including holes), source-polygon
@@ -59,6 +61,10 @@ representation. Input preparation and report writing
 stay on the host. A completed GPU diff sets `backend.gpu_diff_complete` to `true`
 in `report.json`. If CUDA cannot complete the comparison, the command exits `2`
 instead of falling back to a CPU diff.
+
+For per-component review, [stream the vertex records][stream] to a pipe
+with `--stream-vertices`. This preserves the exact coordinates and source
+multiplicities without staging Markdown or a vertex file.
 
 Use `--backend cuda --require-gpu` when GPU work is required but CPU coverage or
 correction is acceptable. The [backend guide][backends] covers supported inputs
@@ -109,6 +115,7 @@ for the sync and run tests with `.venv_mac/bin/python -m pytest`.
 GPL-3.0-only. See `LICENSE`.
 
 [commands]: https://github.com/SandboChang/gdsdiff/blob/main/docs/gdsdiff.md
+[stream]: https://github.com/SandboChang/gdsdiff/blob/main/docs/gdsdiff.md#stream-vertices
 [backends]: https://github.com/SandboChang/gdsdiff/blob/main/docs/gdsdiff.md#backend-selection
 [api]: https://github.com/SandboChang/gdsdiff/blob/main/docs/api.md
 [reports]: https://github.com/SandboChang/gdsdiff/blob/main/docs/gdsdiff_report.md

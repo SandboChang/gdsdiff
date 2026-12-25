@@ -244,7 +244,14 @@ triangle `(1,1), (11,2), (1,10)`. The sloping edge crosses `x=9` at
 partition retains the intersection on the original edge. The independent
 slab test rejects the rounded partition for this example.
 
-- Coverage rows in `diff_vertices.jsonl` use `rings_dbu`. The first ring is
+The [strict CUDA vertex stream](gdsdiff.md#stream-vertices) emits the same
+records as `diff_vertices.jsonl`, coverage first, then source inventory.
+No vertex file is staged: `vertex_sidecar_path` is null and `artifacts`
+lists just the JSON report. Reconcile the respective row counts with
+`coverage_component_count` and `inventory_delta_count`. Do not accept a
+partial stream even if complete rows were read before the failure.
+
+- Coverage rows use `rings_dbu`. The first ring is
   the counterclockwise exterior; later rings are clockwise holes. A vertex
   coordinate is a JSON integer or a reduced signed `numerator/denominator`
   string, with positive denominator. `bbox_dbu` rounds bounds outward to
@@ -286,7 +293,8 @@ slab test rejects the rounded partition for this example.
   independent audit and final report formatting.
 - `rational_coverage_render_s` and `rational_inventory_render_s` measure
   expanded coverage and source record output after native comparison. Both are
-  included in `markdown_format_s` and in full process wall time.
+  included in `markdown_format_s` and in full process wall time. Stream
+  timings include waiting for the reader and are not full-export timings.
 - `rational_artifact_publish_s` measures moving completed staged artifacts
   into place. A filesystem may take longer to replace existing large files
   than to publish into a fresh output directory. This is also inside

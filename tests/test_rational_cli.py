@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import subprocess
 import sys
 from fractions import Fraction
 
@@ -110,6 +111,80 @@ def test_strict_cuda_default_budget_refusal_has_no_cpu_fallback(tmp_path, layout
     assert not report["exact_verification_complete"]
     assert not report["backend"]["cpu_neutral_fallback"]
     assert not (directory / "diff_vertices.jsonl").exists()
+
+
+@pytest.mark.parametrize("arguments", [
+    ["--backend", "cpu"], ["--require-gpu-diff", "--coverage-convention", "legacy-rounded"],
+    ["--require-gpu-diff", "--output-dir", "out"], ["--require-gpu-diff", "--exact-diff-markdown", "full.md"],
+])
+def test_vertex_stream_rejects_invalid_modes(tmp_path, layouts, arguments, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    assert main([*map(str, layouts), "--stream-vertices", "--json-report", "report.json", *arguments]) == 2
+    messages = capsys.readouterr()
+    assert not messages.out and "--stream-vertices" in messages.err
+    assert set(tmp_path.iterdir()) == set(layouts)
+
+
+def _stream_command(layouts, report):
+    return [sys.executable, "-m", "gdsdiff", *map(str, layouts), "--backend", "cuda", "--require-gpu-diff",
+            "--allow-region", "4:0,both,0,0,5,8", "--stream-vertices", "--json-report", str(report)]
+
+
+def test_vertex_stream_requires_pipe(tmp_path, layouts):
+    report = tmp_path / "report.json"
+    result = subprocess.run(_stream_command(layouts, report), stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+    assert result.returncode == 2 and b"requires a pipe" in result.stderr
+    assert not report.exists()
+
+
+@pytest.fixture
+def prepared_cuda():
+    if sys.platform != "linux" or cuda_devices_hidden() or not prepared_cuda_exact_library_path().is_file():
+        pytest.skip("prepared CUDA comparator required")
+    from gdsdiff.backends.cuda_exact import cuda_exact_available
+
+    if not cuda_exact_available():
+        pytest.skip("no CUDA device")
+
+
+@pytest.mark.parametrize("case", ["fractional", "identical", "inventory-only", "hole"])
+def test_cuda_stream_matches_full_export(tmp_path, layouts, prepared_cuda, case):
+    before, after = layouts
+    if case == "identical":
+        layouts = before, before
+    elif case in ("inventory-only", "hole"):
+        lib = gdstk.read_gds(before) if case == "inventory-only" else gdstk.Library()
+        if case == "inventory-only":
+            lib["TOP"].add(lib["TOP"].polygons[0].copy())
+        else:
+            lib.new_cell("TOP").add(gdstk.rectangle((.006, .002), (.008, .007), layer=4))
+        lib.write_gds(after)
+    full = tmp_path / "full"
+    report = tmp_path / "stream" / "report.json"
+    command = _stream_command(layouts, report)
+    expected_exit = main([*command[3:-3], "--output-dir", str(full)])
+    assert expected_exit in (0, 1)
+    with subprocess.Popen(command, stdout=subprocess.PIPE) as run, (full / "diff_vertices.jsonl").open("rb") as oracle:
+        for actual, expected in zip(run.stdout, oracle, strict=True):
+            assert actual == expected
+        assert run.wait(timeout=30) == expected_exit
+    original = json.loads((full / "report.json").read_text())
+    streamed = json.loads(report.read_text())
+    for key in ("status", "backend", "selection", "layers", "coverage_component_count", "inventory_delta_count"):
+        assert streamed[key] == original[key]
+    assert streamed["backend"]["gpu_diff_complete"] and streamed["exact_verification_complete"]
+    assert streamed["vertex_sidecar_path"] is None and streamed["artifacts"] == {"json_report": str(report)}
+    assert list(report.parent.iterdir()) == [report]
+
+
+def test_cuda_stream_broken_pipe_is_incomplete(tmp_path, layouts, prepared_cuda):
+    report = tmp_path / "report.json"
+    with subprocess.Popen(_stream_command(layouts, report), stdout=subprocess.PIPE) as run:
+        run.stdout.close()
+        assert run.wait(timeout=30) == 2
+    evidence = json.loads(report.read_text())
+    assert not evidence["exact_verification_complete"] and not evidence["backend"]["gpu_diff_complete"]
+    assert evidence["errors"] and not evidence["vertex_sidecar_path"]
 
 
 @pytest.fixture

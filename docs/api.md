@@ -18,8 +18,9 @@ contracts include:
   capability inspection.
 
 Deep modules remain importable for advanced use, but downstream packages
-should prefer these root exports. `gdsdiff.__version__` is derived from installed
-distribution metadata; reports use the same version.
+should prefer these root exports. `gdsdiff.__version__` comes from the installed
+wheel's own metadata or the source version when running a checkout. Reports
+use the same version.
 
 ## Compare and verify
 

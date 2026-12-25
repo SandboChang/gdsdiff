@@ -196,10 +196,16 @@ def compare_gds_files(
     exact_component_backend: str = "none",
     command: tuple[str, ...] = (),
     _cli_report_only: bool = False,
+    _cli_vertex_stream: Path | None = None,
 ) -> CompareRunResult:
     start = perf_counter()
     if config.require_gpu_diff and config.coverage_convention == CoverageConvention.AUTO:
         config = replace(config, coverage_convention=CoverageConvention.EXACT_RATIONAL)
+    if _cli_vertex_stream is not None and not (
+        _cli_report_only and config.require_gpu_diff and config.coverage_convention == CoverageConvention.EXACT_RATIONAL
+        and json_report_path is not None and exact_diff_markdown_path is None
+    ):
+        raise ValueError("vertex streaming requires the strict rational CUDA CLI and a JSON report")
     if config.coverage_convention == CoverageConvention.EXACT_RATIONAL:
         if (exact or verify_exact_after_fast or use_structural_guard or use_native_geometry_guard or
                 exact_component_backend != "none" or not use_fast_shortcuts):
@@ -208,7 +214,7 @@ def compare_gds_files(
 
         result = compare_rational(config,exact_diff_markdown_path=exact_diff_markdown_path,markdown_path=markdown_path,
                                   diff_gds_path=diff_gds_path,audit_cpu_oracle=audit_cpu_oracle,report_only=_cli_report_only,
-                                  command=command,start=start)
+                                  command=command,start=start,vertex_stream=_cli_vertex_stream)
         if json_report_path is not None:
             artifacts = result.artifacts | {"json_report": str(json_report_path)}
             report = replace(result.report,artifacts=artifacts)
